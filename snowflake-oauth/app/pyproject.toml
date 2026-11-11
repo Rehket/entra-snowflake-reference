@@ -1,0 +1,15 @@
+[project]
+name = "snowflake-obo-demo"
+version = "0.1.0"
+description = "Entra sign-in -> on-behalf-of token exchange -> Snowflake External OAuth, with a Datastar UI"
+requires-python = ">=3.12"
+dependencies = [
+    "azure-identity>=1.25",
+    "azure-keyvault-secrets>=4.10",
+    "datastar-py>=1.0.3,<2",
+    "itsdangerous>=2.2",
+    "msal>=1.39",
+    "snowflake-connector-python>=5.2",
+    "starlette>=1.10",
+    "uvicorn>=0.54",
+]

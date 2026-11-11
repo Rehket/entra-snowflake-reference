@@ -1,0 +1,159 @@
+# Runs kvrotate as a user-assigned managed identity, using GitHub OIDC and a
+# federated credential (no stored Azure secret). One-time setup: GITHUB_ACTIONS.md.
+#
+# Runs from kvrotate/ (kvrotate.py, secrets.toml, requirements-snowflake.txt).
+#   Daily schedule:   `activate` (promotes staged values that are due; no-op otherwise)
+#                     DISABLED for now; uncomment `schedule:` below once secrets.toml has entries.
+#   Manual dispatch:  check | rotate | activate | prune, dry run by default
+#
+#   gh workflow run kvrotate.yml -f command=check
+#   gh workflow run kvrotate.yml -f command=rotate -f only="session-signing-key" -f dry_run=false
+
+name: kvrotate
+
+on:
+  # schedule:
+  #   - cron: "17 6 * * *"
+  workflow_dispatch:
+    inputs:
+      command:
+        description: kvrotate command
+        type: choice
+        options: [check, rotate, activate, prune]
+        default: check
+      only:
+        description: Space-separated NAME or VAULT/NAME entries (blank = all)
+        type: string
+        required: false
+      dry_run:
+        description: Dry run (uncheck to make changes)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  id-token: write   # lets azure/login request the GitHub OIDC token
+
+concurrency:
+  group: kvrotate   # never two rotations at once; queue, don't cancel
+  cancel-in-progress: false
+
+jobs:
+  kvrotate:
+    # GitHub-hosted by default (ships az and OpenSSL 3; has /dev/shm for kvrotate's temp files).
+    # Set the repository variable KVROTATE_RUNS_ON to a JSON label list, e.g.
+    # ["self-hosted","snowflake-egress"], to run where Snowflake's network policy already allows
+    # the traffic. Self-hosted runners only on PRIVATE repositories. See GITHUB_ACTIONS.md.
+    runs-on: ${{ fromJSON(vars.KVROTATE_RUNS_ON || '"ubuntu-24.04"') }}
+    # The federated credential's subject is <sub_claim_prefix>:environment:kvrotate-prod
+    # (repo:<owner>@<owner id>/<repo>@<repo id> for repositories with immutable subjects),
+    # so only jobs in this environment can become the managed identity.
+    environment: kvrotate-prod
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: kvrotate
+    env:
+      KVROTATE_CONFIG: secrets.toml
+      # Inputs reach the shell only through env vars, never through ${{ }} inside
+      # `run:`, because `only` is free text and would otherwise be script injection.
+      CMD: ${{ github.event_name == 'schedule' && 'activate' || inputs.command }}
+      ONLY: ${{ inputs.only }}
+      DRY_RUN: ${{ github.event_name != 'schedule' && inputs.dry_run }}
+      # Snowflake sign-in as the managed identity (snowflake-keypair entries with register = true).
+      # The connector exchanges the GitHub OIDC token in this file for the identity's Entra token;
+      # kvrotate rewrites the file with a fresh GitHub token before every Snowflake sign-in.
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_FEDERATED_TOKEN_FILE: /dev/shm/kvrotate-azure-federated-token
+      SNOWFLAKE_DISABLE_PLATFORM_DETECTION: "true"   # skip the connector's cloud-metadata telemetry probes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Per-job Azure CLI profile
+        # On a self-hosted runner az would otherwise share ~/.azure with the machine's user:
+        # the job could see their login, and its logout would end it. RUNNER_TEMP is per job.
+        run: echo "AZURE_CONFIG_DIR=$RUNNER_TEMP/azure" >> "$GITHUB_ENV"
+
+      - name: Use a user-installed Azure CLI (self-hosted runners)
+        # e.g. `uv tool install azure-cli==<version>` puts az in ~/.local/bin, which a runner
+        # service's PATH usually lacks. No-op on GitHub-hosted runners.
+        run: if [ -x "$HOME/.local/bin/az" ]; then echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
+
+      - name: Install the Snowflake connector
+        # Only snowflake-keypair entries with register = true import it. This job can mint OIDC
+        # tokens and write to Key Vault, so every package (dependencies too) is pinned by hash.
+        run: python -m pip install --disable-pip-version-check --no-input --require-hashes --no-deps -r requirements-snowflake.txt
+
+      - name: Tool versions
+        run: |
+          python --version
+          python -c "import snowflake.connector as s; print('snowflake-connector-python', s.__version__)"
+          az version --query '"azure-cli"' -o tsv
+          openssl version
+
+      - name: Azure login (OIDC as the managed identity)
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906  # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}   # the managed identity's client ID, not its object ID
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true             # kvrotate only uses the Key Vault data plane and Graph
+
+      - name: Pre-fetch Key Vault and Graph tokens
+        # az exchanges GitHub's short-lived OIDC token for an Entra token the first
+        # time each resource is used. Doing it now, while the GitHub token is fresh,
+        # avoids AADSTS700024 ("client assertion is not within its valid time range")
+        # partway through a long run. Prints expiry times only, never the tokens.
+        run: |
+          az account get-access-token --resource https://vault.azure.net --query expiresOn -o tsv
+          az account get-access-token --resource-type ms-graph --query expiresOn -o tsv
+
+      - name: kvrotate ${{ env.CMD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=("$CMD" -c "$KVROTATE_CONFIG")
+          if [[ -n "${ONLY// /}" ]]; then
+            if [[ "$CMD" == check ]]; then
+              echo "::error::--only does not apply to check"; exit 2
+            fi
+            read -ra only <<< "$ONLY"
+            args+=(--only "${only[@]}")
+          fi
+          if [[ "$DRY_RUN" == true && "$CMD" != check ]]; then
+            args+=(--dry-run)
+          elif [[ "$CMD" == prune ]]; then
+            # A runner has no TTY, so prune's prompt would read EOF and delete nothing.
+            # Dispatching prune with the dry-run box unchecked is the confirmation.
+            args+=(--yes)
+          fi
+          echo "kvrotate.py ${args[*]}"
+          set +e
+          python kvrotate.py "${args[@]}" 2>&1 | tee kvrotate.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          { echo '```'; cat kvrotate.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Upload Snowflake public keys
+        # Public keys aren't secret. Hand this artifact to the Snowflake team.
+        if: always() && env.CMD == 'rotate'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: snowflake-public-keys-${{ github.run_id }}
+          path: kvrotate/public_keys/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Azure logout
+        if: always()
+        run: |
+          az logout || true
+          rm -rf "$AZURE_CONFIG_DIR"
+          rm -f "$AZURE_FEDERATED_TOKEN_FILE" "$AZURE_FEDERATED_TOKEN_FILE.tmp"

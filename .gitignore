@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# kvrotate output
+# Snowflake public keys from local runs (CI publishes them as a run artifact),
+# and the log the workflow's run step writes.
+public_keys/
+kvrotate.log
+
+# Private key material. kvrotate never writes keys to disk outside a 0600 temp
+# file it deletes, so these only guard against hand-made test files.
+*.pem
+*.p8
+*.key
+
+# secrets.toml is NOT ignored: the workflow reads it from the repo, and it holds
+# vault names and app IDs, never secret values.
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# snowflake-oauth: local config and generated files
+snowflake-oauth/config.env
+snowflake-oauth/.state/
+snowflake-oauth/app/.env
