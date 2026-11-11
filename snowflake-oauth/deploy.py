@@ -332,11 +332,42 @@ def verify(cfg: dict[str, str]) -> None:
         log("OK: Snowflake accepted the Entra token")
         return
     print(p.stderr.strip() or p.stdout.strip())
-    log("sign-in failed; asking Snowflake why (SYSTEM$VERIFY_EXTERNAL_OAUTH_TOKEN, as admin)")
-    sql = "use role accountadmin;\nselect system$verify_external_oauth_token('" + token + "') as verification;\n"
-    run(["snow", "sql", *snow_args(cfg), "--stdin"], stdin=sql,
-        show=["snow", "sql", *snow_args(cfg), "--stdin", "<<", "verify-token SQL"], check=False)
+    diagnose_token(cfg, c)
     sys.exit(1)
+
+
+def diagnose_token(cfg: dict[str, str], c: dict) -> None:
+    """Compare the token's claims with the integration, without sending the token anywhere.
+
+    SYSTEM$VERIFY_EXTERNAL_OAUTH_TOKEN would explain more, but it takes the token inside the
+    SQL text, so the token lands in query history, readable there until it expires. That's
+    left to a person to run deliberately (sql/03_verify_token.sql).
+    """
+    log("sign-in failed; comparing the token's claims with the integration (DESC, as admin)")
+    out = run(["snow", "sql", *snow_args(cfg), "--format", "json", "-q",
+               f"use role accountadmin; desc security integration {cfg['INTEGRATION_NAME']}"],
+              capture=True, mutating=False, check=False)
+    props: dict[str, str] = {}
+    with contextlib.suppress(ValueError, TypeError):
+        for result in json.loads(out):
+            for row in result if isinstance(result, list) else [result]:
+                if isinstance(row, dict) and "property" in row:
+                    props[row["property"]] = str(row.get("property_value", ""))
+    if not props:
+        print("    could not read the integration; check its name and your connection's role")
+    issuer, audiences = props.get("EXTERNAL_OAUTH_ISSUER", "?"), props.get("EXTERNAL_OAUTH_AUDIENCE_LIST", "?")
+    checks = [
+        ("issuer", c.get("iss"), issuer, c.get("iss") == issuer),
+        ("audience", c.get("aud"), audiences, str(c.get("aud")) in audiences),
+        ("upn claim", c.get("upn"), "present", bool(c.get("upn"))),
+        ("expiry", f"{int(c.get('exp', 0) - time.time())}s left", "> 0", c.get("exp", 0) > time.time()),
+    ]
+    for name, have, want, ok in checks:
+        print(f"    {'ok  ' if ok else 'FAIL'} {name}: token {have!r}, integration {want!r}")
+    if all(ok for *_, ok in checks):
+        print(f"    claims match; is there a user whose {cfg['USER_MAPPING_ATTRIBUTE']} equals the upn?")
+    print("    For Snowflake's own verdict, an admin can run sql/03_verify_token.sql. It puts the token")
+    print("    in query history, so run it deliberately: anyone who can read that history can use the token until it expires.")
 
 
 # --------------------------------------------------------------------------- teardown / status

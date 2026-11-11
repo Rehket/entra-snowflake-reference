@@ -63,9 +63,9 @@ jobs:
       # Snowflake sign-in as the managed identity (snowflake-keypair entries with register = true).
       # The connector exchanges the GitHub OIDC token in this file for the identity's Entra token;
       # kvrotate rewrites the file with a fresh GitHub token before every Snowflake sign-in.
+      # AZURE_FEDERATED_TOKEN_FILE is set per job by the "Per-job credential directories" step.
       AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
       AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-      AZURE_FEDERATED_TOKEN_FILE: /dev/shm/kvrotate-azure-federated-token
       SNOWFLAKE_DISABLE_PLATFORM_DETECTION: "true"   # skip the connector's cloud-metadata telemetry probes
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -76,10 +76,17 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Per-job Azure CLI profile
+      - name: Per-job credential directories
         # On a self-hosted runner az would otherwise share ~/.azure with the machine's user:
         # the job could see their login, and its logout would end it. RUNNER_TEMP is per job.
-        run: echo "AZURE_CONFIG_DIR=$RUNNER_TEMP/azure" >> "$GITHUB_ENV"
+        # The federated token file goes in a fresh 0700 directory in memory (/dev/shm), not at
+        # a fixed path another local user could predict or pre-create.
+        working-directory: .
+        run: |
+          echo "AZURE_CONFIG_DIR=$RUNNER_TEMP/azure" >> "$GITHUB_ENV"
+          token_dir=$(mktemp -d /dev/shm/kvrotate.XXXXXXXX)
+          echo "KVROTATE_TOKEN_DIR=$token_dir" >> "$GITHUB_ENV"
+          echo "AZURE_FEDERATED_TOKEN_FILE=$token_dir/azure-federated-token" >> "$GITHUB_ENV"
 
       - name: Use a user-installed Azure CLI (self-hosted runners)
         # e.g. `uv tool install azure-cli==<version>` puts az in ~/.local/bin, which a runner
@@ -156,4 +163,4 @@ jobs:
         run: |
           az logout || true
           rm -rf "$AZURE_CONFIG_DIR"
-          rm -f "$AZURE_FEDERATED_TOKEN_FILE" "$AZURE_FEDERATED_TOKEN_FILE.tmp"
+          if [ -n "${KVROTATE_TOKEN_DIR:-}" ]; then rm -rf "$KVROTATE_TOKEN_DIR"; fi

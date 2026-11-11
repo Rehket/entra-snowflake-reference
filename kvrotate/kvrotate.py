@@ -1065,11 +1065,17 @@ def refresh_github_federated_token() -> None:
     except (OSError, ValueError, KeyError) as e:
         raise SnowflakeError(f"could not get a GitHub OIDC token: {REDACTOR.redact(str(e))}") from None
     REDACTOR.add(token)
-    tmp = f"{path}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(token)
-    os.replace(tmp, path)
+    # mkstemp: a new, unpredictable name created with O_EXCL and mode 0600, so a file or
+    # symlink planted next to the target can't capture the token. Then an atomic rename.
+    fd, tmp = tempfile.mkstemp(prefix=".kvrotate-token-", dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(token)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     log.debug("refreshed the federated token file %s", path)
 
 

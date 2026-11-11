@@ -228,7 +228,7 @@ Tokens themselves are never displayed or logged.
 | `Invalid OAuth access token` right after switching token version | Clients still hold a cached token of the old version (up to ~90 min), or the integration still has the old issuer/audience. |
 | `AADSTS65001` consent required | Consent grant missing or not yet propagated (minutes). |
 | `AADSTS7000215` invalid client secret | Secret rotated or expired; the demo app re-reads Key Vault automatically. |
-| Anything else | `sql/03_verify_token.sql`, or `deploy.py verify`, which runs `SYSTEM$VERIFY_EXTERNAL_OAUTH_TOKEN` for you on failure. |
+| Anything else | `deploy.py verify` compares the token's claims with the integration on failure. `sql/03_verify_token.sql` gives Snowflake's own verdict, but puts the token in query history. |
 
 ## Sources
 
