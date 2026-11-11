@@ -21,7 +21,8 @@ The guide explaining why each piece is shaped the way it is:
 |---|---|
 | [`snowflake-oauth/`](snowflake-oauth/README.md) | Entra app registrations (Bicep), the Snowflake security integration and users (SQL), `deploy.py` to drive both, and a small Starlette + Datastar demo app that runs the on-behalf-of exchange |
 | [`kvrotate/`](kvrotate/GITHUB_ACTIONS.md) | `kvrotate.py`: rotates Entra app secrets, Snowflake key pairs and random values into Key Vault, driven by a TOML file. Standard library only, plus the Snowflake connector for key registration |
-| [`.github/workflows/kvrotate.yml`](.github/workflows/kvrotate.yml) | Runs kvrotate as a managed identity over GitHub OIDC |
+| [`examples/`](examples/) | The smallest working versions: a GitHub Actions workflow and a Python script that sign in to Snowflake as a managed identity. Start here to learn the flow. |
+| [`.github/workflows/kvrotate.yml`](.github/workflows/kvrotate.yml) | The hardened version: runs kvrotate as a managed identity over GitHub OIDC |
 | [`.github/workflows/test.yml`](.github/workflows/test.yml) | kvrotate's unit tests |
 
 ## Start here
@@ -47,7 +48,7 @@ longer served. Users signed in to Snowflake through the demo app with Entra v2 t
 | Bicep / Microsoft Graph Bicep extension | 0.49.2 / `v1.0` 1.0.0 |
 | OpenSSL | 3.0.13 |
 | Snowflake CLI | 3.33.0 |
-| snowflake-connector-python | 5.2.0 (workload identity needs 3.17+) |
+| snowflake-connector-python | 5.2.0 |
 | msal | 1.39.0 |
 | azure-identity / azure-keyvault-secrets | 1.27.0 / 4.12.0 |
 | starlette / uvicorn | 1.10.0 / 0.54.0 |
@@ -59,6 +60,10 @@ them.
 
 ## Before you use this
 
+* **Run the rotation from a private repository** on a GitHub plan that supports environment
+  branch policies on private repositories (Pro, Team or Enterprise). The GitHub environment is
+  what limits which branches can act as the managed identity, and public run logs would list
+  your vaults, apps and Snowflake users.
 * **Self-hosted runners belong on private repositories only.** The workflow defaults to
   GitHub-hosted runners. If your Snowflake network policy rejects them, read "Where the job
   runs" in `kvrotate/GITHUB_ACTIONS.md` before switching.

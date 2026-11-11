@@ -28,7 +28,7 @@
 USE ROLE USERADMIN;
 
 CREATE ROLE IF NOT EXISTS <% role %>
-  COMMENT = 'Rotates key pairs of the service users it is granted MODIFY PROGRAMMATIC AUTHENTICATION METHODS on.';
+  COMMENT = 'Rotates key pairs of the service users it is granted MODIFY PROGRAMMATIC AUTHENTICATION METHODS on. Managed by snowflake-entra-oauth.';
 -- Roll up to USERADMIN (user management), not SYSADMIN: SYSADMIN is held by people's
 -- application users, who should not be able to replace service users' keys.
 GRANT ROLE <% role %> TO ROLE USERADMIN;

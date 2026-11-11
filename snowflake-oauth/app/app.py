@@ -54,7 +54,7 @@ DATASTAR = ('<script type="module" crossorigin="anonymous" '
 
 def load_env(path: Path) -> dict[str, str]:
     env = {}
-    for line in path.read_text().splitlines():
+    for line in (path.read_text() if path.exists() else "").splitlines():
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             k, v = line.split("=", 1)
@@ -63,6 +63,10 @@ def load_env(path: Path) -> dict[str, str]:
 
 
 CFG = load_env(Path(__file__).with_name(".env"))
+_missing = [k for k in ("TENANT_ID", "CLIENT_ID", "SNOWFLAKE_ACCOUNT", "CLIENT_SECRET_VAULT", "CLIENT_SECRET_NAME")
+            if not CFG.get(k)]
+if _missing:
+    raise SystemExit(f"app/.env is missing {', '.join(_missing)}; run `deploy.py entra-up` (it writes app/.env)")
 AUTHORITY = f"https://login.microsoftonline.com/{CFG['TENANT_ID']}"
 VERIFY_SQL = ("select current_user(), current_role(), current_secondary_roles(), "
               "is_role_in_session('ACCOUNTADMIN')")

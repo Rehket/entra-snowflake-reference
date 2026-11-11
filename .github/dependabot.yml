@@ -4,3 +4,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: uv
+    directory: /snowflake-oauth/app
+    schedule:
+      interval: weekly
+# kvrotate/requirements-snowflake.txt is hash-locked with uv pip compile; regenerate it by hand
+# (command in the file's header) so a person reviews every changed hash.

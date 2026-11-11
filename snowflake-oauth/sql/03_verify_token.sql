@@ -2,7 +2,13 @@
 -- Diagnose a rejected token. Run as ACCOUNTADMIN (or a role with OWNERSHIP/USAGE on the
 -- integration). Metadata only; no warehouse is used.
 --
---   snow sql -f sql/03_verify_token.sql -D "token=<access token>"
+--   Don't pass the token with -D: it would show up in shell history and `ps`. With the token
+--   in a 0600 file, printf (a shell builtin, so not visible in `ps`) feeds it on stdin:
+--
+--   printf "use role accountadmin;\nselect system\$verify_external_oauth_token('%s');\n" \
+--     "$(cat token.txt)" | snow sql --stdin
+--
+--   Or paste it into a Snowsight worksheet you delete afterwards.
 --
 -- Output explains which check failed: issuer, audience, signature (JWS keys), expiry, scope,
 -- or user mapping. The token is a credential valid for about an hour, and this statement puts

@@ -16,7 +16,7 @@
 // apps; `deploy.py down` deletes them explicitly.
 //
 // The demo app's client secret is NOT created here (the Graph Bicep extension can't create
-// password credentials); deploy.py creates a short-lived one with `az ad app credential reset --append`.
+// password credentials); deploy.py creates the first one with kvrotate and stores it in Key Vault.
 
 extension microsoftGraphV1
 
@@ -91,10 +91,12 @@ resource snowflakeResource 'Microsoft.Graph/applications@v1.0' = {
     ] : []
   }
   // v2 access tokens don't carry `upn` by default; Snowflake maps users on it, so add it.
-  // (Harmless for v1, which already includes it.) Guests get their #EXT# UPN.
+  // (Harmless for v1, which already includes it.) Per Microsoft's optional-claims reference,
+  // include_externally_authenticated_upn makes guests' tokens carry their #EXT# UPN from this
+  // tenant; without it guests may get no usable upn. Not tested with a guest user.
   optionalClaims: {
     accessToken: [
-      { name: 'upn', essential: false }
+      { name: 'upn', essential: false, additionalProperties: ['include_externally_authenticated_upn'] }
     ]
   }
 }

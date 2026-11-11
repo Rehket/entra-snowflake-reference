@@ -21,10 +21,17 @@ rotate    Generate a new value for every selected entry and push it. A failure
           on one entry does not stop the others. Exits 1 if any entry failed.
 activate  Promote staged values (see "Delayed activation") whose activate-at
           time has passed into the live secret.
-prune     Entra entries: delete old password credentials, keeping the newest
-          N plus every credential a Key Vault version still references.
-          Snowflake entries with register = true: remove kvrotate's named key
-          pairs whose key no Key Vault version (live or staged) references.
+prune     Entra entries: delete password credentials whose displayName starts
+          with entra_display_name_prefix (anything else on the app is never
+          touched), except the newest N of those and every credential that an
+          enabled Key Vault version of the entry's live or staged secret
+          references, or that another entry for the same app and object
+          references. Snowflake entries with register = true: remove key pairs
+          that this entry created (name <prefix>_<UTC timestamp> and comment
+          "kvrotate: <vault>/<name>") whose fingerprint no enabled Key Vault
+          version (live or staged) references. If a key Key Vault serves is
+          not ACTIVE in Snowflake, prune removes nothing and reports a failure
+          (run rotate).
 
 --dry-run prints planned actions and exact commands (secret values are never
 known or shown) and changes nothing. For rotate it runs no commands at all;
@@ -69,9 +76,11 @@ kvrotate signs in as the automation user and adds the new public key to the
 target user as a named key pair (ALTER USER ... ADD KEY PAIR <prefix>_<UTC
 timestamp>), confirms its fingerprint, signs in as the target user with the new
 private key (verify_login), and only then pushes the private key to Key Vault.
-Any failure after the add removes the key again. The previous key keeps working
+Any failure after the add removes the key again, unless Key Vault's latest version
+already carries the new key's fingerprint (the push may have succeeded even though
+az reported an error); then the key is kept. The previous key keeps working
 until prune removes it (REMOVE KEY PAIR), which only touches kvrotate's own
-keys that no Key Vault version references; legacy RSA_PUBLIC_KEY /
+keys that no enabled Key Vault version references; legacy RSA_PUBLIC_KEY /
 RSA_PUBLIC_KEY_2 keys and hand-added keys are left alone. Snowflake allows 10
 named key pairs per user. The automation role needs only
 MODIFY PROGRAMMATIC AUTHENTICATION METHODS on each target user. Requires
@@ -592,6 +601,25 @@ def load_config(path: Path) -> Config:
         else:
             seen[key] = f"[[secret]] #{idx} {role}"
 
+    # Two entries on one target would each treat the other's credential or key as foreign.
+    targets: dict[tuple, Entry] = {}
+    for e in entries:
+        st = e.settings
+        if isinstance(st, EntraSettings):
+            key: tuple | None = ("entra", st.app_id.lower(), st.object)
+            what = f"Entra app_id {st.app_id} object {st.object!r}"
+        elif isinstance(st, SnowflakeSettings) and st.register:
+            key = ("snowflake", st.svc_username.upper())
+            what = f"Snowflake user {st.svc_username} (register = true)"
+        else:
+            continue
+        if key in targets:
+            o = targets[key]
+            errors.append(f"[[secret]] #{e.index} ({e.name}) and [[secret]] #{o.index} ({o.name}) "
+                          f"both target {what}; use one entry per target")
+        else:
+            targets[key] = e
+
     for e in entries:
         if isinstance(e.settings, SnowflakeSettings) and e.settings.register and "snowflake" not in raw:
             errors.append(f"[[secret]] #{e.index} ({e.name}): register = true needs a [snowflake] table")
@@ -631,6 +659,7 @@ class Context:
     now: datetime = field(default_factory=utc_now)
     dry_run: bool = False
     snowflake: SnowflakeConn | None = None
+    entries: list[Entry] = field(default_factory=list)  # every configured entry, even with --only
 
     @property
     def public_key_dir(self) -> Path:
@@ -770,8 +799,8 @@ def list_versions_cmd(vault: str, name: str) -> list[str]:
     return ["keyvault", "secret", "list-versions", "--vault-name", vault, "--name", name]
 
 
-def latest_version(vault: str, name: str) -> VersionInfo | None:
-    """Metadata of the version Key Vault serves as 'latest', or None if the secret doesn't exist.
+def list_versions(vault: str, name: str) -> list[VersionInfo]:
+    """Metadata of every version of a secret ([] if it doesn't exist).
 
     Uses list-versions rather than `secret show`: show fetches the value and
     fails on a disabled version; list-versions returns attributes and tags only.
@@ -780,10 +809,8 @@ def latest_version(vault: str, name: str) -> VersionInfo | None:
         versions = run_az(list_versions_cmd(vault, name))
     except AzError as e:
         if e.not_found:
-            return None
+            return []
         raise
-    if not versions:
-        return None
     infos = []
     for v in versions:
         attrs = v.get("attributes") or {}
@@ -791,8 +818,41 @@ def latest_version(vault: str, name: str) -> VersionInfo | None:
                                  created=parse_time(attrs.get("created")),
                                  expires=parse_time(attrs.get("expires")),
                                  content_type=v.get("contentType"), tags=v.get("tags") or {}))
+    return infos
+
+
+def latest_version(vault: str, name: str) -> VersionInfo | None:
+    """The version Key Vault serves as 'latest', or None if the secret doesn't exist."""
+    infos = list_versions(vault, name)
+    if not infos:
+        return None
     epoch = datetime.min.replace(tzinfo=timezone.utc)
     return max(infos, key=lambda i: i.created or epoch)
+
+
+def kv_secret_names(entry: Entry) -> list[str]:
+    """The live secret, plus the staging secret when delayed activation is configured."""
+    return [entry.name, entry.staged_name] if entry.staged else [entry.name]
+
+
+def enabled_tag_values(entry: Entry, tag: str) -> set[str]:
+    """`tag` values on every enabled version of the entry's live and staged secrets."""
+    return {v.tags[tag] for n in kv_secret_names(entry) for v in list_versions(entry.vault, n)
+            if v.enabled and v.tags.get(tag)}
+
+
+def push_landed(entry: Entry, tag: str, value: str) -> bool | None:
+    """After a failed deliver: does the target secret's latest version already carry tag == value?
+
+    True means the write committed (the failure was after it, e.g. unparseable
+    output or a lost response). None means the check itself failed.
+    """
+    try:
+        latest = latest_version(entry.vault, target_name(entry))
+    except Exception as e:
+        log.error("%s: could not check whether the push landed: %s", entry.label, e)
+        return None
+    return bool(latest and latest.tags.get(tag) == value)
 
 
 # --------------------------------------------------------------------------- type: entra-app-secret
@@ -892,12 +952,20 @@ class EntraAppSecret:
             version_id = deliver(ctx, entry, password, content_type=TEXT_CONTENT_TYPE, expires=expires,
                                  type_tags=self._type_tags(s, key_id, dn))
         except Exception as push_err:
-            log.error("Key Vault push failed; rolling back credential keyId=%s", key_id)
-            try:
-                run_az(build_credential_delete_cmd(s.object, s.app_id, key_id), capture_json=False)
-                log.warning("rolled back: deleted credential keyId=%s", key_id)
-            except Exception as rb_err:
-                _log_orphan(s, f"rollback failed: {rb_err}", dn, key_id)
+            landed = push_landed(entry, "entra-key-id", key_id)
+            if landed is not False:
+                why = ("Key Vault's latest version already references it" if landed
+                       else "could not check Key Vault")
+                log.error("Key Vault push reported failure, but the push may have succeeded (%s); "
+                          "KEPT credential keyId=%s (%s). Check %s, then delete it by hand if unused.",
+                          why, key_id, dn, entry.label)
+            else:
+                log.error("Key Vault push failed; rolling back credential keyId=%s", key_id)
+                try:
+                    run_az(build_credential_delete_cmd(s.object, s.app_id, key_id), capture_json=False)
+                    log.warning("rolled back: deleted credential keyId=%s", key_id)
+                except Exception as rb_err:
+                    _log_orphan(s, f"rollback failed: {rb_err}", dn, key_id)
             raise KvRotateError(f"push failed: {push_err}") from None
         return Result(entry.label, "ok", f"keyId {key_id}; {version_id}")
 
@@ -910,7 +978,7 @@ class EntraAppSecret:
             f"look up its keyId: {fmt_cmd('az', az_argv(lst))}",
             plan_deliver(ctx, entry, content_type=TEXT_CONTENT_TYPE, expires=end,
                          type_tags=self._type_tags(s, "<key-id>", dn)),
-            f"on push failure, roll back: "
+            f"on push failure, unless Key Vault's latest version already references the new credential, roll back: "
             f"{fmt_cmd('az', az_argv(build_credential_delete_cmd(s.object, s.app_id, '<key-id>'), capture_json=False))}",
         ]
 
@@ -918,22 +986,22 @@ class EntraAppSecret:
         s: EntraSettings = entry.settings
         creds = run_az(["ad", s.object, "credential", "list", "--id", s.app_id]) or []
 
-        protected: set[str] = set()
+        prefix = ctx.defaults.entra_display_name_prefix
+        protected = enabled_tag_values(entry, "entra-key-id")
         live = latest_version(entry.vault, entry.name)
-        if live and live.tags.get("entra-key-id"):
-            protected.add(live.tags["entra-key-id"])
-        else:
+        if not (live and live.tags.get("entra-key-id")):
             log.warning("%s: current Key Vault version has no entra-key-id tag; keeping newest %d only",
                         entry.label, keep)
-        if entry.staged:
-            staged = latest_version(entry.vault, entry.staged_name)
-            if staged and staged.enabled and staged.tags.get("entra-key-id"):
-                protected.add(staged.tags["entra-key-id"])  # pending activation; don't delete it
+        for other in ctx.entries:  # another entry on the same app/object may serve credentials too
+            os_ = other.settings
+            if (other.index != entry.index and isinstance(os_, EntraSettings)
+                    and os_.app_id.lower() == s.app_id.lower() and os_.object == s.object):
+                protected |= enabled_tag_values(other, "entra-key-id")
         known = {c.get("keyId") for c in creds}
         for kid in protected - known:
             log.warning("%s: Key Vault references keyId %s, which is not on the %s", entry.label, kid, s.object)
 
-        doomed = select_prune_candidates(sort_credentials(creds), keep, protected)
+        doomed = select_prune_candidates(sort_credentials(creds), keep, protected, prefix)
         if not doomed:
             return Result(entry.label, "ok", f"nothing to prune ({len(creds)} credentials)")
         out(f"{entry.label}: {len(doomed)} of {len(creds)} credentials on {s.object} {s.app_id} "
@@ -968,10 +1036,12 @@ def sort_credentials(creds: list[dict]) -> list[dict]:
                   key=lambda c: parse_time(c.get("startDateTime")) or epoch, reverse=True)
 
 
-def select_prune_candidates(ordered: list[dict], keep: int, protected: set[str]) -> list[dict]:
-    """Everything except the newest `keep` and the protected keyIds."""
-    kept = {c["keyId"] for c in ordered[:keep]} | protected
-    return [c for c in ordered if c["keyId"] not in kept]
+def select_prune_candidates(ordered: list[dict], keep: int, protected: set[str], prefix: str) -> list[dict]:
+    """Credentials kvrotate owns (displayName starts with `prefix`), minus the newest `keep` of
+    those and the protected keyIds. `ordered` is newest first. Other credentials are never candidates."""
+    owned = [c for c in ordered if str(c.get("displayName") or "").startswith(prefix)]
+    kept = {c["keyId"] for c in owned[:keep]} | protected
+    return [c for c in owned if c["keyId"] not in kept]
 
 
 def confirm(prompt: str) -> bool:
@@ -1141,12 +1211,19 @@ class KeyPair:
     name: str
     fingerprint: str
     status: str
+    comment: str = ""
+
+
+def key_comment(entry: Entry) -> str:
+    """The comment _rotate_registered writes on every key pair it adds for this entry."""
+    # vault and secret names are restricted to [a-z0-9-] by config validation: safe in a literal.
+    return f"kvrotate: {entry.vault}/{entry.name}"
 
 
 def list_key_pairs(session: SnowflakeSession, user: str) -> list[KeyPair]:
     """The user's named key pairs (SHOW USER KEY PAIRS; needs MODIFY PROGRAMMATIC AUTHENTICATION METHODS)."""
     return [KeyPair(name=str(r.get("NAME", "")), fingerprint=str(r.get("FINGERPRINT", "")),
-                    status=str(r.get("STATUS", "")).upper())
+                    status=str(r.get("STATUS", "")).upper(), comment=str(r.get("COMMENT") or ""))
             for r in session.query(f"show user key pairs for user {user}")]
 
 
@@ -1155,14 +1232,19 @@ def new_key_pair_name(prefix: str, now: datetime) -> str:
     return f"{prefix}_{now.strftime('%Y%m%dT%H%M%SZ')}".upper()
 
 
-def managed_by(prefix: str, key: KeyPair) -> bool:
-    """Keys kvrotate created for this entry. Others (legacy PUBLIC_KEY_1/2, hand-added) are never touched."""
-    return re.fullmatch(rf"{re.escape(prefix.upper())}_\d{{8}}T\d{{6}}Z", key.name.upper()) is not None
+def managed_by(prefix: str, key: KeyPair, comment: str) -> bool:
+    """Keys this entry created: name <prefix>_<UTC timestamp> and exactly the comment it writes.
+
+    Others (legacy PUBLIC_KEY_1/2, hand-added, another entry's) are never touched.
+    """
+    return (re.fullmatch(rf"{re.escape(prefix.upper())}_\d{{8}}T\d{{6}}Z", key.name.upper()) is not None
+            and key.comment == comment)
 
 
-def select_key_prune_candidates(keys: list[KeyPair], prefix: str, protected: set[str]) -> list[KeyPair]:
-    """kvrotate's keys for this entry whose fingerprint no Key Vault version references."""
-    return [k for k in keys if managed_by(prefix, k) and k.fingerprint not in protected]
+def select_key_prune_candidates(keys: list[KeyPair], prefix: str, comment: str,
+                                protected: set[str]) -> list[KeyPair]:
+    """This entry's keys whose fingerprint no enabled Key Vault version references."""
+    return [k for k in keys if managed_by(prefix, k, comment) and k.fingerprint not in protected]
 
 
 def public_key_body(public_pem: bytes) -> str:
@@ -1197,17 +1279,22 @@ def verify_key_login(cfg: SnowflakeConn, user: str, private_pem: bytes) -> None:
     raise SnowflakeError(f"could not sign in as {user} with the new key: {last}")
 
 
+def key_vault_fingerprints(entry: Entry) -> tuple[set[str], set[str]]:
+    """(protected, served): fingerprints on any enabled version of the live and staged secrets, and
+    the subset Key Vault actually hands out (the live secret's latest version, plus a staged latest
+    version awaiting activation)."""
+    tag = "snowflake-pubkey-fp"
+    served = set()
+    for n in kv_secret_names(entry):
+        latest = latest_version(entry.vault, n)
+        if latest and latest.tags.get(tag) and (n == entry.name or latest.enabled):
+            served.add(latest.tags[tag])
+    return enabled_tag_values(entry, tag) | served, served
+
+
 def referenced_fingerprints(entry: Entry) -> set[str]:
-    """Fingerprints Key Vault serves: the live version, plus a staged version awaiting activation."""
-    fps = set()
-    live = latest_version(entry.vault, entry.name)
-    if live and live.tags.get("snowflake-pubkey-fp"):
-        fps.add(live.tags["snowflake-pubkey-fp"])
-    if entry.staged:
-        staged = latest_version(entry.vault, entry.staged_name)
-        if staged and staged.enabled and staged.tags.get("snowflake-pubkey-fp"):
-            fps.add(staged.tags["snowflake-pubkey-fp"])
-    return fps
+    """Fingerprints that must not be removed: any enabled version, live or staged."""
+    return key_vault_fingerprints(entry)[0]
 
 
 # --------------------------------------------------------------------------- type: snowflake-keypair
@@ -1312,8 +1399,7 @@ class SnowflakeKeypair:
         sql = f"alter user {s.svc_username} add key pair {name} public_key = '{body}'"
         if s.expires_in_days:
             sql += f" days_to_expiry = {s.expires_in_days}"
-        # vault and secret names are restricted to [a-z0-9-] by config validation: safe in a literal.
-        return sql + f" comment = 'kvrotate: {entry.vault}/{entry.name}'"
+        return sql + f" comment = '{key_comment(entry)}'"
 
     def _rotate_registered(self, entry: Entry, ctx: Context) -> Result:
         """Add the new public key as a named key pair, verify it, then push the private key.
@@ -1339,6 +1425,7 @@ class SnowflakeKeypair:
                                      f"{MAX_KEY_PAIRS_PER_USER}); run prune first")
             private_pem, public_pem, fp = self._generate(s)
             session.query(self._add_key_sql(entry, name, public_key_body(public_pem)))
+            pushing = False
             try:
                 added = next((k for k in list_key_pairs(session, user) if k.name.upper() == name), None)
                 if added is None or added.fingerprint != fp:
@@ -1347,15 +1434,24 @@ class SnowflakeKeypair:
                 log.info("added key pair %s to %s (fingerprint %s)", name, user, fp)
                 if s.verify_login:
                     verify_key_login(sf, user, private_pem)
+                pushing = True
                 version_id = deliver(ctx, entry, private_pem.decode("ascii"), content_type=PEM_CONTENT_TYPE,
                                      expires=expires, type_tags={"snowflake-user": user, "snowflake-pubkey-fp": fp,
                                                                  "snowflake-key-name": name})
             except Exception:
-                log.error("rolling back: removing key pair %s from %s", name, user)
-                try:
-                    session.query(f"alter user {user} remove key pair {name}")
-                except KvRotateError as e:
-                    log.error("ROLLBACK FAILED, remove key pair %s from %s by hand: %s", name, user, e)
+                # deliver can fail after Key Vault committed the write: never remove a key it may serve.
+                landed = push_landed(entry, "snowflake-pubkey-fp", fp) if pushing else False
+                if landed is not False:
+                    log.error("Key Vault push reported failure, but the push may have succeeded (%s); KEPT key "
+                              "pair %s on %s (fingerprint %s). Check %s; run prune once it is settled.",
+                              "Key Vault's latest version already has this fingerprint" if landed
+                              else "could not check Key Vault", name, user, fp, entry.label)
+                else:
+                    log.error("rolling back: removing key pair %s from %s", name, user)
+                    try:
+                        session.query(f"alter user {user} remove key pair {name}")
+                    except KvRotateError as e:
+                        log.error("ROLLBACK FAILED, remove key pair %s from %s by hand: %s", name, user, e)
                 raise
         failed = self._write_public_key(entry, ctx, public_pem, fp, version_id)
         if failed:
@@ -1386,7 +1482,8 @@ class SnowflakeKeypair:
               if s.verify_login else []),
             plan_deliver(ctx, entry, content_type=PEM_CONTENT_TYPE, expires=expires,
                          type_tags={**tags, "snowflake-key-name": name}),
-            f"on any failure after the add: alter user {u} remove key pair {name}",
+            f"on any failure after the add: alter user {u} remove key pair {name} "
+            f"(kept if Key Vault's latest version already has the new fingerprint)",
             pk,
             "the previous key stays until `prune`",
         ]
@@ -1399,17 +1496,24 @@ class SnowflakeKeypair:
         sf = ctx.snowflake
         assert sf is not None
         user = s.svc_username
-        protected = referenced_fingerprints(entry)
+        protected, served = key_vault_fingerprints(entry)
         if not protected:
             return Result(entry.label, "skipped", "no Key Vault version has a snowflake-pubkey-fp tag; "
                                                   "not removing any key")
         with snowflake_session(sf) as session:
             keys = list_key_pairs(session, user)
             active = {k.fingerprint for k in keys if k.status == "ACTIVE"}
+            inactive = served - active
+            if inactive:
+                log.error("%s: Key Vault serves fingerprint(s) %s, which are NOT active on %s; removing nothing",
+                          entry.label, sorted(inactive), user)
+                return Result(entry.label, "failed",
+                              f"Key Vault serves a key Snowflake doesn't accept ({', '.join(sorted(inactive))}); "
+                              f"nothing removed. Run rotate first")
             for fp in protected - active:
-                log.warning("%s: Key Vault serves fingerprint %s, which is NOT an active key on %s",
+                log.warning("%s: an older enabled Key Vault version has fingerprint %s, which is not active on %s",
                             entry.label, fp, user)
-            doomed = [k for k in select_key_prune_candidates(keys, s.key_name_prefix, protected)
+            doomed = [k for k in select_key_prune_candidates(keys, s.key_name_prefix, key_comment(entry), protected)
                       if PLAIN_IDENTIFIER_RE.match(k.name)]
             if not doomed:
                 return Result(entry.label, "ok", f"nothing to prune ({len(keys)} key pair(s) on {user})")
@@ -1609,7 +1713,7 @@ def _load(args) -> tuple[Config, list[Entry], Context]:
         log.warning("%s has no [[secret]] entries; nothing to do", args.config)
     entries = select_entries(cfg.entries, getattr(args, "only", None))
     ctx = Context(defaults=cfg.defaults, base_dir=cfg.path.resolve().parent,
-                  dry_run=getattr(args, "dry_run", False), snowflake=cfg.snowflake)
+                  dry_run=getattr(args, "dry_run", False), snowflake=cfg.snowflake, entries=cfg.entries)
     return cfg, entries, ctx
 
 

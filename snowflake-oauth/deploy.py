@@ -26,6 +26,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -150,11 +151,17 @@ def rotator_principal_id(cfg: dict[str, str]) -> str:
 
 
 def entra_up(cfg: dict[str, str]) -> None:
-    rotator_oid = rotator_principal_id(cfg) if cfg.get("ROTATION_VAULT") else ""
+    if cfg["DEPLOY_DEMO_APP"].lower() == "true" and not cfg.get("ROTATION_VAULT"):
+        sys.exit("DEPLOY_DEMO_APP=true needs ROTATION_VAULT: the demo app's client secret lives only in "
+                 "Key Vault. Set it to a vault you can write to, or set DEPLOY_DEMO_APP=false.")
+    rotator_oid = rotator_principal_id(cfg) if cfg.get("ROTATOR_IDENTITY") else ""
 
     log(f"resource group {cfg['RESOURCE_GROUP']} (holds deployment history only)")
+    if az_json(["group", "exists", "-n", cfg["RESOURCE_GROUP"]]) and not owns_resource_group(cfg):
+        sys.exit(f"resource group {cfg['RESOURCE_GROUP']} exists and isn't tagged purpose={DEPLOYMENT}; "
+                 "pick a new RESOURCE_GROUP (down deletes it)")
     run(["az", "group", "create", "-n", cfg["RESOURCE_GROUP"], "-l", cfg["LOCATION"],
-         "--tags", "purpose=snowflake-entra-oauth", "-o", "none", "--only-show-errors"])
+         "--tags", f"purpose={DEPLOYMENT}", "-o", "none", "--only-show-errors"])
 
     log("Bicep: Entra apps, service principals, admin consent")
     run(["az", "deployment", "group", "create", "-g", cfg["RESOURCE_GROUP"], "-n", DEPLOYMENT,
@@ -281,6 +288,8 @@ def snowflake_up(cfg: dict[str, str]) -> None:
          "-D", f"mapping_attribute={cfg['USER_MAPPING_ATTRIBUTE']}"])
 
     if cfg.get("APP_USER"):
+        if not cfg.get("APP_USER_ROLE"):
+            sys.exit("APP_USER needs APP_USER_ROLE: the user's normal (non-admin) working role")
         if cfg["APP_USER_ROLE"].upper() in ADMIN_ROLES:
             sys.exit(f"APP_USER_ROLE={cfg['APP_USER_ROLE']} is an administrator role; see sql/10_app_user.sql")
         if cfg["USER_MAPPING_ATTRIBUTE"] != "LOGIN_NAME":
@@ -372,16 +381,53 @@ def diagnose_token(cfg: dict[str, str], c: dict) -> None:
 
 # --------------------------------------------------------------------------- teardown / status
 
+MARKER = "Managed by snowflake-entra-oauth"   # in the COMMENT of every Snowflake object the SQL creates
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def owns_resource_group(cfg: dict[str, str]) -> bool:
+    return az_json(["group", "show", "-n", cfg["RESOURCE_GROUP"], "--query", "tags.purpose"]) == DEPLOYMENT
+
+
+def snowflake_comment(cfg: dict[str, str], kind: str, name: str) -> str | None:
+    """COMMENT of a user/role/integration named exactly `name`, or None if it doesn't exist."""
+    out = run(["snow", "sql", *snow_args(cfg), "--format", "json", "-q", f"show {kind} like '{name}'"],
+              capture=True, mutating=False, check=False)
+    with contextlib.suppress(ValueError, TypeError):
+        rows = json.loads(out)
+        rows = rows[0] if rows and isinstance(rows[0], list) else rows
+        for row in rows:
+            if isinstance(row, dict) and str(row.get("name", "")).upper() == name.upper():
+                return str(row.get("comment") or "")
+    return None
+
+
 def down(cfg: dict[str, str]) -> None:
     log(f"Snowflake: drop {cfg['INTEGRATION_NAME']} and the users/role this kit created")
-    # Blank names fall back to a name that can't exist, so DROP ... IF EXISTS is a no-op.
+    # Only objects whose COMMENT carries MARKER are dropped: a config value pointing at a real
+    # user, role or integration (MANAGED_USER = an existing service user, say) is left alone.
+    # Skipped names fall back to one that can't exist, so DROP ... IF EXISTS is a no-op.
     none = "SNOWFLAKE_ENTRA_OAUTH_UNSET"
-    run(["snow", "sql", *snow_args(cfg), "-f", str(ROOT / "sql" / "99_teardown.sql"),
-         "-D", f"integration_name={cfg['INTEGRATION_NAME']}",
-         "-D", f"app_user={cfg.get('APP_USER') or none}",
-         "-D", f"automation_user={cfg.get('AUTOMATION_USER') or none}",
-         "-D", f"automation_role={cfg.get('AUTOMATION_ROLE') or none}",
-         "-D", f"managed_user={cfg.get('MANAGED_USER') or none}"], check=False)
+    targets = {"integration_name": ("security integrations", cfg.get("INTEGRATION_NAME")),
+               "app_user": ("users", cfg.get("APP_USER")),
+               "automation_user": ("users", cfg.get("AUTOMATION_USER")),
+               "automation_role": ("roles", cfg.get("AUTOMATION_ROLE")),
+               "managed_user": ("users", cfg.get("MANAGED_USER"))}
+    params = []
+    for var, (kind, name) in targets.items():
+        value = none
+        if name and not IDENTIFIER.fullmatch(name):
+            log(f"skip {name!r}: not a plain identifier")
+        elif name:
+            comment = snowflake_comment(cfg, kind, name)
+            if comment is None:
+                log(f"{name}: not found")
+            elif MARKER not in comment:
+                log(f"keep {name}: its comment doesn't say {MARKER!r}, so this kit didn't create it")
+            else:
+                value = name
+        params += ["-D", f"{var}={value}"]
+    run(["snow", "sql", *snow_args(cfg), "-f", str(ROOT / "sql" / "99_teardown.sql"), *params], check=False)
 
     if cfg.get("ROTATION_VAULT"):
         vault, name = cfg["ROTATION_VAULT"], cfg["ROTATION_SECRET_NAME"]
@@ -409,8 +455,11 @@ def down(cfg: dict[str, str]) -> None:
                  f"https://graph.microsoft.com/v1.0/directory/deletedItems/{a['id']}"], check=False)
 
     if az_json(["group", "exists", "-n", cfg["RESOURCE_GROUP"]]):
-        log(f"delete resource group {cfg['RESOURCE_GROUP']}")
-        run(["az", "group", "delete", "-n", cfg["RESOURCE_GROUP"], "--yes", "--only-show-errors"])
+        if not owns_resource_group(cfg):
+            log(f"keep resource group {cfg['RESOURCE_GROUP']}: not tagged purpose={DEPLOYMENT}")
+        else:
+            log(f"delete resource group {cfg['RESOURCE_GROUP']}")
+            run(["az", "group", "delete", "-n", cfg["RESOURCE_GROUP"], "--yes", "--only-show-errors"])
 
     for p in (STATE / "handoff.env", STATE / "kvrotate.toml", ROOT / "app" / ".env"):
         if p.exists() and not DRY_RUN:

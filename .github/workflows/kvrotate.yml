@@ -96,7 +96,12 @@ jobs:
       - name: Install the Snowflake connector
         # Only snowflake-keypair entries with register = true import it. This job can mint OIDC
         # tokens and write to Key Vault, so every package (dependencies too) is pinned by hash.
-        run: python -m pip install --disable-pip-version-check --no-input --require-hashes --no-deps -r requirements-snowflake.txt
+        # A per-job venv keeps packages from persisting on a self-hosted runner between jobs.
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            --require-hashes --no-deps -r requirements-snowflake.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Tool versions
         run: |
@@ -131,6 +136,10 @@ jobs:
               echo "::error::--only does not apply to check"; exit 2
             fi
             read -ra only <<< "$ONLY"
+            for o in "${only[@]}"; do
+              # Entry names only: a token starting with - would be parsed as another option.
+              if [[ "$o" == -* ]]; then echo "::error::only: '$o' is not an entry name"; exit 2; fi
+            done
             args+=(--only "${only[@]}")
           fi
           if [[ "$DRY_RUN" == true && "$CMD" != check ]]; then
@@ -160,7 +169,9 @@ jobs:
 
       - name: Azure logout
         if: always()
+        working-directory: .
+        # Only when the per-job profile was set: otherwise az would log out ~/.azure, the
+        # runner machine's own session on a self-hosted runner.
         run: |
-          az logout || true
-          rm -rf "$AZURE_CONFIG_DIR"
+          if [ -n "${AZURE_CONFIG_DIR:-}" ]; then az logout || true; rm -rf "$AZURE_CONFIG_DIR"; fi
           if [ -n "${KVROTATE_TOKEN_DIR:-}" ]; then rm -rf "$KVROTATE_TOKEN_DIR"; fi

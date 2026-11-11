@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import unittest.mock
 import subprocess
@@ -351,6 +353,7 @@ class EntraTests(KvRotateTestCase):
 
     def test_rollback_on_push_failure(self):
         self.entra_rules(set_ok=False)
+        self.on("keyvault secret list-versions", [version("v0", tags={"entra-key-id": "kid-old"})])
         code, so, se, logs = self.run_main("rotate", "-c", str(self.config(ENTRA)))
         self.assertEqual(code, 1)
         self.assertEqual(self.cmds()[-1], "ad app credential delete")
@@ -360,8 +363,26 @@ class EntraTests(KvRotateTestCase):
         self.assertNotIn("ORPHANED", logs)
         self.assert_no_secret(PASSWORD, so, se, logs)
 
+    def test_rollback_skipped_when_key_vault_already_references_new_credential(self):
+        self.entra_rules(set_ok=False)
+        self.on("keyvault secret list-versions", [version("v1", tags={"entra-key-id": "kid-new"})])
+        code, so, se, logs = self.run_main("rotate", "-c", str(self.config(ENTRA)))
+        self.assertEqual(code, 1)
+        self.assertNotIn("ad app credential delete", self.cmds())
+        self.assertRegex(logs, r"may have succeeded.*KEPT credential keyId=kid-new")
+        self.assertIn("FAILED", so)
+
+    def test_rollback_skipped_when_key_vault_check_fails(self):
+        self.entra_rules(set_ok=False)  # no list-versions rule: the fake az errors
+        code, _, _, logs = self.run_main("rotate", "-c", str(self.config(ENTRA)))
+        self.assertEqual(code, 1)
+        self.assertNotIn("ad app credential delete", self.cmds())
+        self.assertIn("could not check whether the push landed", logs)
+        self.assertIn("KEPT credential keyId=kid-new", logs)
+
     def test_failed_rollback_logs_orphan_key_id(self):
         self.entra_rules(set_ok=False, delete_ok=False)
+        self.on("keyvault secret list-versions", [])
         code, so, se, logs = self.run_main("rotate", "-c", str(self.config(ENTRA)))
         self.assertEqual(code, 1)
         self.assertRegex(logs, r"ORPHANED ENTRA CREDENTIAL.*keyId=kid-new")
@@ -386,7 +407,7 @@ class EntraTests(KvRotateTestCase):
 
 def cred(kid, days_ago):
     start = NOW - timedelta(days=days_ago)
-    return {"displayName": f"cred-{kid}", "keyId": kid, "startDateTime": iso(start),
+    return {"displayName": f"kvrotate-{kid}", "keyId": kid, "startDateTime": iso(start),
             "endDateTime": iso(start + timedelta(days=180))}
 
 
@@ -454,6 +475,73 @@ class PruneTests(KvRotateTestCase):
         self.on("ad app credential delete")
         self.run_main("prune", "-c", str(self.config(staged_entra)), "--keep", "1", "--yes")
         self.assertEqual(self.deleted(), ["k2", "k4"])
+
+    def test_foreign_credentials_are_never_candidates(self):
+        hand = {"displayName": "hand-made", "keyId": "h1", "startDateTime": iso(NOW - timedelta(days=500)),
+                "endDateTime": iso(NOW + timedelta(days=5))}
+        nameless = {"keyId": "h2", "startDateTime": iso(NOW - timedelta(days=400))}
+        other_tool = {**cred("h3", 300), "displayName": "terraform-h3"}
+        self.on("ad app credential list", [hand, nameless, other_tool, *self.CREDS])
+        self.on("keyvault secret list-versions", [version("v1", tags={"entra-key-id": "k1"})])
+        self.on("ad app credential delete")
+        code, _, se, _ = self.run_main("prune", "-c", str(self.config(ENTRA)), "--keep", "2", "--yes")
+        self.assertEqual(code, 0, se)
+        self.assertEqual(self.deleted(), ["k3", "k4", "k5"])  # h1, h2, h3 untouched
+
+    def test_keep_counts_only_owned_credentials(self):
+        # Newer foreign credentials must not use up the keep window.
+        newer = [{**cred(f"f{i}", i), "displayName": f"other-{i}"} for i in range(3)]
+        self.on("ad app credential list", [*newer, *self.CREDS])
+        self.on("keyvault secret list-versions", [version("v1")])
+        self.on("ad app credential delete")
+        self.run_main("prune", "-c", str(self.config(ENTRA)), "--keep", "2", "--yes")
+        self.assertEqual(self.deleted(), ["k3", "k4", "k5"])
+
+    def test_every_enabled_version_is_protected_but_not_disabled_ones(self):
+        self.on("ad app credential list", self.CREDS)
+        self.on("keyvault secret list-versions", [
+            version("v3", tags={"entra-key-id": "k1"}, created_days_ago=0),
+            version("v2", tags={"entra-key-id": "k4"}, created_days_ago=5),               # older, enabled
+            version("v1", tags={"entra-key-id": "k5"}, created_days_ago=9, enabled=False),  # disabled
+        ])
+        self.on("ad app credential delete")
+        self.run_main("prune", "-c", str(self.config(ENTRA)), "--keep", "1", "--yes")
+        self.assertEqual(self.deleted(), ["k2", "k3", "k5"])
+
+    def test_every_enabled_staged_version_is_protected(self):
+        staged_entra = ENTRA + "activate_after_days = 3\n"
+        self.on("ad app credential list", self.CREDS)
+        self.on("keyvault secret list-versions", [version("v1", tags={"entra-key-id": "k1"})],
+                contains="--name apex-search-client-secret -o")
+        self.on("keyvault secret list-versions", [
+            version("v3", tags={"entra-key-id": "k2"}, created_days_ago=0),
+            version("v2", tags={"entra-key-id": "k3"}, created_days_ago=4)],
+                contains="apex-search-client-secret-next")
+        self.on("ad app credential delete")
+        self.run_main("prune", "-c", str(self.config(staged_entra)), "--keep", "1", "--yes")
+        self.assertEqual(self.deleted(), ["k4", "k5"])
+
+    def test_credentials_served_by_another_entry_on_the_same_app_are_protected(self):
+        # load_config now rejects two entries on one target, so build the context by hand.
+        entry = kvrotate.load_config(self.config(ENTRA)).entries[0]
+        sibling = dataclasses.replace(entry, index=2, name="apex-other-secret")
+        ctx = kvrotate.Context(defaults=kvrotate.Defaults(), base_dir=self.tmp, entries=[entry, sibling])
+        self.on("ad app credential list", self.CREDS)
+        self.on("keyvault secret list-versions", [version("v1", tags={"entra-key-id": "k1"})],
+                contains="--name apex-search-client-secret -o")
+        self.on("keyvault secret list-versions", [version("v1", tags={"entra-key-id": "k4"})],
+                contains="--name apex-other-secret -o")
+        self.on("ad app credential delete")
+        with contextlib.redirect_stdout(io.StringIO()):
+            res = kvrotate.REGISTRY["entra-app-secret"].prune(entry, ctx, 1, True)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(self.deleted(), ["k2", "k3", "k5"])  # k4 belongs to the sibling
+
+    def test_select_prune_candidates_directly(self):
+        ordered = kvrotate.sort_credentials([*self.CREDS, {"displayName": "x", "keyId": "x1",
+                                                            "startDateTime": iso(NOW - timedelta(days=99))}])
+        got = kvrotate.select_prune_candidates(ordered, 1, {"k2"}, "kvrotate-")
+        self.assertEqual([c["keyId"] for c in got], ["k3", "k4", "k5"])
 
     def test_non_entra_entries_skipped(self):
         code, so, _, logs = self.run_main("prune", "-c", str(self.config(RANDOM_HEX)), "--yes")
@@ -689,8 +777,9 @@ account = "ORG-ACCT"
 user = "SVC_KVROTATE"
 role = "KVROTATE"
 """
-OLD_KEY = {"name": "KVROTATE_20260101T000000Z", "fp": "SHA256:old=", "status": "ACTIVE"}
-LIVE_KEY = {"name": "KVROTATE_20260601T000000Z", "fp": "SHA256:live=", "status": "ACTIVE"}
+SF_COMMENT = "kvrotate: kv-example-data/snowflake-svc-etl-private-key"
+OLD_KEY = {"name": "KVROTATE_20260101T000000Z", "fp": "SHA256:old=", "status": "ACTIVE", "comment": SF_COMMENT}
+LIVE_KEY = {"name": "KVROTATE_20260601T000000Z", "fp": "SHA256:live=", "status": "ACTIVE", "comment": SF_COMMENT}
 LEGACY_KEY = {"name": "PUBLIC_KEY_1", "fp": "SHA256:legacy=", "status": "ACTIVE"}
 HAND_KEY = {"name": "LAPTOP", "fp": "SHA256:hand=", "status": "ACTIVE"}
 
@@ -748,12 +837,14 @@ class FakeCursor:
         self.sf.sql.append((self.who, sql))
         words = sql.split()
         if sql.startswith("show user key pairs for user"):
-            self.description = [("name",), ("fingerprint",), ("status",)]
-            self._rows = [(k["name"], k["fp"], k["status"]) for k in self.sf.keys]
+            self.description = [("name",), ("fingerprint",), ("status",), ("comment",)]
+            self._rows = [(k["name"], k["fp"], k["status"], k.get("comment")) for k in self.sf.keys]
         elif sql.startswith("alter user") and words[3:5] == ["add", "key"]:
             body = sql.split("'")[1]
             fp = "SHA256:wrong=" if self.sf.wrong_fingerprint else fp_of_body(body)
-            self.sf.keys.append({"name": words[6], "fp": fp, "status": "ACTIVE"})
+            m = re.search(r" comment = '([^']*)'", sql)
+            self.sf.keys.append({"name": words[6], "fp": fp, "status": "ACTIVE",
+                                 "comment": m.group(1) if m else None})
         elif sql.startswith("alter user") and words[3:5] == ["remove", "key"]:
             self.sf.keys = [k for k in self.sf.keys if k["name"] != words[6]]
         elif sql.startswith("select current_user()"):
@@ -878,6 +969,104 @@ class SnowflakeRegisterTests(KvRotateTestCase):
         # legacy (PUBLIC_KEY_1) and hand-added keys are never kvrotate's to remove
         self.assertEqual(sf.names(), [LIVE_KEY["name"], "PUBLIC_KEY_1", "LAPTOP"])
 
+    def removed_sql(self, sf):
+        return [q for _, q in sf.sql if " remove key pair " in q]
+
+    def test_prune_never_removes_keys_with_a_foreign_or_missing_comment(self):
+        mk = lambda ts, comment, fp: {"name": f"KVROTATE_{ts}Z", "fp": fp, "status": "ACTIVE", "comment": comment}
+        other_entry = mk("20260301T000000", "kvrotate: kv-other/other-secret", "SHA256:other=")
+        no_comment = mk("20260302T000000", None, "SHA256:nc=")
+        blank = mk("20260303T000000", "", "SHA256:blank=")
+        sf = self.use(FakeSnowflake(keys=[OLD_KEY, LIVE_KEY, other_entry, no_comment, blank]))
+        self.on("keyvault secret list-versions", [version("v2", tags={"snowflake-pubkey-fp": "SHA256:live="})])
+        code, _, se, _ = self.run_main("prune", "-c", self.cfg(), "--yes")
+        self.assertEqual(code, 0, se)
+        self.assertEqual(self.removed_sql(sf), [f"alter user SVC_ETL remove key pair {OLD_KEY['name']}"])
+        self.assertEqual(sf.names(), [LIVE_KEY["name"], other_entry["name"], no_comment["name"], blank["name"]])
+
+    def test_comment_written_by_rotate_is_what_prune_recognises(self):
+        sf = self.use(FakeSnowflake())
+        self.on("keyvault secret list-versions", [])
+        self.on("keyvault secret set", SET_OK)
+        self.assertEqual(self.run_main("rotate", "-c", self.cfg())[0], 0)
+        self.assertEqual(sf.keys[-1]["comment"], SF_COMMENT)
+        sf.keys.insert(0, dict(OLD_KEY))
+        self.rules.clear()
+        self.on("keyvault secret list-versions",
+                [version("v2", tags={"snowflake-pubkey-fp": sf.keys[-1]["fp"]})])
+        self.assertEqual(self.run_main("prune", "-c", self.cfg(), "--yes")[0], 0)
+        self.assertEqual(sf.names(), [sf.keys[-1]["name"]])
+
+    def test_prune_protects_every_enabled_version_not_just_the_latest(self):
+        gone = {"name": "KVROTATE_20260301T000000Z", "fp": "SHA256:gone=", "status": "ACTIVE", "comment": SF_COMMENT}
+        sf = self.use(FakeSnowflake(keys=[OLD_KEY, LIVE_KEY, gone]))
+        self.on("keyvault secret list-versions", [
+            version("v3", tags={"snowflake-pubkey-fp": "SHA256:live="}, created_days_ago=0),
+            version("v2", tags={"snowflake-pubkey-fp": "SHA256:old="}, created_days_ago=5),
+            version("v1", tags={"snowflake-pubkey-fp": "SHA256:gone="}, created_days_ago=9, enabled=False),
+        ])
+        code, _, se, _ = self.run_main("prune", "-c", self.cfg(), "--yes")
+        self.assertEqual(code, 0, se)
+        self.assertEqual(sf.names(), [OLD_KEY["name"], LIVE_KEY["name"]])  # only the disabled version's key goes
+
+    def test_prune_refuses_when_a_served_key_is_not_active(self):
+        dead = {**LIVE_KEY, "status": "EXPIRED"}
+        sf = self.use(FakeSnowflake(keys=[OLD_KEY, dead]))
+        self.on("keyvault secret list-versions", [version("v2", tags={"snowflake-pubkey-fp": "SHA256:live="})])
+        code, so, _, logs = self.run_main("prune", "-c", self.cfg(), "--yes")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.removed_sql(sf), [])
+        self.assertEqual(sf.names(), [OLD_KEY["name"], dead["name"]])
+        self.assertRegex(so, r"FAILED.*Key Vault serves a key Snowflake doesn't accept.*Run rotate")
+
+    def test_prune_refuses_when_served_key_is_missing_from_snowflake(self):
+        sf = self.use(FakeSnowflake(keys=[OLD_KEY]))
+        self.on("keyvault secret list-versions", [version("v2", tags={"snowflake-pubkey-fp": "SHA256:live="})])
+        code, so, _, _ = self.run_main("prune", "-c", self.cfg(), "--yes")
+        self.assertEqual(code, 1)
+        self.assertEqual(sf.names(), [OLD_KEY["name"]])
+        self.assertIn("run rotate".lower(), so.lower())
+
+    def latest_with_new_fp(self, sf):
+        """Patch latest_version so Key Vault 'already has' whatever key was just added."""
+        def fake(vault, name):
+            return kvrotate.VersionInfo(id="https://kv/secrets/s/v9", enabled=True, created=NOW, expires=None,
+                                        content_type=None, tags={"snowflake-pubkey-fp": sf.keys[-1]["fp"]})
+        patcher = unittest.mock.patch.object(kvrotate, "latest_version", fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_rollback_skipped_when_key_vault_already_has_the_new_fingerprint(self):
+        sf = self.use(FakeSnowflake(keys=[LIVE_KEY]))
+        self.on("keyvault secret set", exit=1, stderr="ERROR: response lost")
+        self.latest_with_new_fp(sf)
+        code, so, _, logs = self.run_main("rotate", "-c", self.cfg())
+        self.assertEqual(code, 1)
+        self.assertEqual(len(sf.keys), 2)  # the new key is kept
+        self.assertEqual(self.removed_sql(sf), [])
+        self.assertRegex(logs, r"may have succeeded.*KEPT key pair")
+        self.assertNotIn("rolling back", logs)
+        self.assertIn("FAILED", so)
+
+    def test_rollback_skipped_when_key_vault_check_fails(self):
+        sf = self.use(FakeSnowflake(keys=[LIVE_KEY]))
+        self.on("keyvault secret set", exit=1, stderr="ERROR: response lost")
+        # no list-versions rule: the fake az errors, so the check fails and the key is kept
+        code, _, _, logs = self.run_main("rotate", "-c", self.cfg())
+        self.assertEqual(code, 1)
+        self.assertEqual(len(sf.keys), 2)
+        self.assertIn("could not check whether the push landed", logs)
+        self.assertIn("could not check Key Vault", logs)
+
+    def test_rollback_still_happens_when_key_vault_has_a_different_fingerprint(self):
+        sf = self.use(FakeSnowflake(keys=[LIVE_KEY]))
+        self.on("keyvault secret set", exit=1, stderr="ERROR: Forbidden")
+        self.on("keyvault secret list-versions", [version("v1", tags={"snowflake-pubkey-fp": "SHA256:live="})])
+        code, _, _, logs = self.run_main("rotate", "-c", self.cfg())
+        self.assertEqual(code, 1)
+        self.assertEqual(sf.names(), [LIVE_KEY["name"]])
+        self.assertIn("rolling back", logs)
+
     def test_prune_without_key_vault_fingerprint_removes_nothing(self):
         sf = self.use(FakeSnowflake(keys=[OLD_KEY]))
         self.on("keyvault secret list-versions", [version("v1")])
@@ -892,6 +1081,26 @@ class SnowflakeConfigTests(KvRotateTestCase):
         with self.assertRaises(kvrotate.ConfigError) as cm:
             kvrotate.load_config(self.config(body))
         return "\n".join(cm.exception.errors)
+
+    def test_duplicate_entra_target_is_rejected(self):
+        second = ENTRA.replace("apex-search-client-secret", "apex-second").replace(APP_ID, APP_ID.upper())
+        msg = self.errors(ENTRA + second)
+        self.assertRegex(msg, r"#2 \(apex-second\) and \[\[secret\]\] #1 \(apex-search-client-secret\) "
+                              r"both target Entra app_id")
+
+    def test_entra_same_app_different_object_is_allowed(self):
+        second = ENTRA.replace("apex-search-client-secret", "apex-sp") + 'object = "sp"\n'
+        self.assertEqual(len(kvrotate.load_config(self.config(ENTRA + second)).entries), 2)
+
+    def test_duplicate_registered_snowflake_user_is_rejected_case_insensitively(self):
+        second = SF_REGISTER.replace("snowflake-svc-etl-private-key", "etl-two").replace("SVC_ETL", "svc_etl")
+        msg = self.errors(SF_TABLE + SF_REGISTER + second)
+        self.assertRegex(msg, r"#2 \(etl-two\) and \[\[secret\]\] #1 \(snowflake-svc-etl-private-key\) "
+                              r"both target Snowflake user svc_etl")
+
+    def test_unregistered_snowflake_duplicates_are_allowed(self):
+        second = SNOWFLAKE.replace("snowflake-svc-etl-private-key", "etl-two")
+        self.assertEqual(len(kvrotate.load_config(self.config(SNOWFLAKE + second)).entries), 2)
 
     def test_register_needs_snowflake_table(self):
         self.assertIn("needs a [snowflake] table", self.errors(SF_REGISTER))
@@ -958,10 +1167,13 @@ class KeyNameTests(unittest.TestCase):
         self.assertEqual(name, "KVROTATE_20261111T160509Z")
         self.assertRegex(name, kvrotate.PLAIN_IDENTIFIER_RE)
         kp = kvrotate.KeyPair
-        self.assertTrue(kvrotate.managed_by("KVROTATE", kp(name, "f", "ACTIVE")))
+        c = "kvrotate: kv/s"
+        self.assertTrue(kvrotate.managed_by("KVROTATE", kp(name, "f", "ACTIVE", c), c))
+        self.assertFalse(kvrotate.managed_by("KVROTATE", kp(name, "f", "ACTIVE", ""), c))
+        self.assertFalse(kvrotate.managed_by("KVROTATE", kp(name, "f", "ACTIVE", "kvrotate: kv/other"), c))
         for other in ("PUBLIC_KEY_1", "KVROTATE", "KVROTATE_X", "OTHER_20261111T160509Z",
                       "KVROTATE_20261111T160509Z_ROTATED_1700000000000"):
-            self.assertFalse(kvrotate.managed_by("KVROTATE", kp(other, "f", "ACTIVE")), other)
+            self.assertFalse(kvrotate.managed_by("KVROTATE", kp(other, "f", "ACTIVE", c), c), other)
 
 if __name__ == "__main__":
     unittest.main()

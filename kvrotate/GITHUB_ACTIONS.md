@@ -38,7 +38,8 @@ to the vaults.
 
 `OwnedBy` limits writes to apps the identity owns. Per Microsoft's permissions
 reference, it still lets the identity **list every application and service
-principal in the tenant**. That is read-only, but tell your security reviewers.
+principal in the tenant**, and to create new applications (which it then owns).
+Tell your security reviewers.
 
 ## Setup
 
@@ -68,9 +69,18 @@ TENANT_ID=$(az account show --query tenantId -o tsv)
 Role assignments, app ownership and Graph app roles take the object ID
 (`principalId`). Mixing them up is the most common failure.
 
-### 2. Federated credential (GitHub → identity)
+### 2. GitHub environment, then the federated credential (GitHub → identity)
+
+Create the environment and its branch policy **first**. The federated credential trusts any job
+that declares the environment, so until the policy exists, any branch could use the identity.
 
 ```bash
+gh api -X PUT "repos/$GH_REPO/environments/$GH_ENV" \
+  -F 'deployment_branch_policy[protected_branches]=false' \
+  -F 'deployment_branch_policy[custom_branch_policies]=true'
+gh api -X POST "repos/$GH_REPO/environments/$GH_ENV/deployment-branch-policies" \
+  -f name=main -f type=branch
+
 # The subject's repo part, exactly as GitHub will send it. Repositories using immutable
 # subjects (the default for new ones) send repo:<owner>@<owner id>/<repo>@<repo id>;
 # older ones send repo:<owner>/<repo>. Ask GitHub rather than guessing:
@@ -88,8 +98,14 @@ Immutable subjects use numeric IDs, so a renamed repository, or a deleted one
 recreated under the same name, can't inherit the identity.
 
 The subject is tied to the **environment**, not a branch. Only jobs that
-declare `environment: kvrotate-prod` can become the identity. Step 6 limits
-which branches may use that environment.
+declare `environment: kvrotate-prod` can become the identity, and the branch
+policy above limits that to `main`.
+
+**Check your plan.** Deployment branch policies on *private* repositories need
+GitHub Pro, Team or Enterprise. On a Free private repository the environment
+exists but can't be limited to `main`, so anyone who can push a branch can
+run a job as the identity. Use a paid plan, a public repository with
+GitHub-hosted runners, or accept that every writer is trusted.
 
 ### 3. Key Vault
 
@@ -158,21 +174,20 @@ Adding an app to `secrets.toml` later means repeating this step for it.
 Otherwise its rotation fails with a Graph 403 and the other entries still
 run.
 
-### 6. GitHub environment and variables
+### 6. GitHub variables
 
 ```bash
-gh api -X PUT "repos/$GH_REPO/environments/$GH_ENV" \
-  -F 'deployment_branch_policy[protected_branches]=false' \
-  -F 'deployment_branch_policy[custom_branch_policies]=true'
-gh api -X POST "repos/$GH_REPO/environments/$GH_ENV/deployment-branch-policies" \
-  -f name=main -f type=branch
-
 gh variable set AZURE_CLIENT_ID --env $GH_ENV --body "$MI_CLIENT_ID"
 gh variable set AZURE_TENANT_ID --env $GH_ENV --body "$TENANT_ID"
 ```
 
 These are **variables**, not secrets. The IDs aren't sensitive, and keeping
 them as variables leaves them readable in logs for troubleshooting.
+
+**On a public repository, run logs are public.** `check` prints the tenant and
+subscription; `rotate` and `prune` log vault names, app IDs, Snowflake users and
+key fingerprints, and the step summary repeats them. None are secrets, but
+together they map your estate. Run this workflow from a private repository.
 
 Commit `kvrotate/secrets.toml` (copy `secrets.example.toml`; it holds no secret
 values) and the workflow to `main`. Scheduled workflows only run from the default branch.

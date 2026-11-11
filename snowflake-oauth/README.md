@@ -150,15 +150,17 @@ It does not own those users and can't change their roles or grants.
 | Snowflake role `KVROTATE` | Granted to `SVC_KVROTATE`; rolls up to USERADMIN, not SYSADMIN, so application users can't replace service users' keys |
 | Example managed user `SVC_EXAMPLE_KEYPAIR` | `GRANT MODIFY PROGRAMMATIC AUTHENTICATION METHODS ON USER SVC_EXAMPLE_KEYPAIR TO ROLE KVROTATE` |
 
-**Signing in from GitHub Actions.** The Snowflake drivers' Azure provider normally asks the
-VM's metadata endpoint (IMDS) for a token, and GitHub runners have none. The drivers also
-accept the AKS-style federated token file, which works on a runner: write the job's GitHub
-OIDC token (audience `api://AzureADTokenExchange`) to a file and set `AZURE_CLIENT_ID` (the
-managed identity's client id), `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE`. The driver
+**Signing in from GitHub Actions.** The Python connector's Azure provider normally asks the
+VM's metadata endpoint (IMDS) for a token, and GitHub runners have none. It also reads the
+AKS-style federated token file, which works on a runner: write the job's GitHub OIDC token
+(audience `api://AzureADTokenExchange`) to a file and set `AZURE_CLIENT_ID` (the managed
+identity's client id), `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE`. The connector
 exchanges it for the managed identity's token and signs in. The job must run in the GitHub
-environment that matches the identity's federated credential (`kvrotate-prod`). Then connect with
-`authenticator='WORKLOAD_IDENTITY', workload_identity_provider='AZURE'` (Python connector
-3.17+). On an Azure VM, App Service or Functions, only `MANAGED_IDENTITY_CLIENT_ID` is needed.
+environment that matches the identity's federated credential (`kvrotate-prod`). Then connect
+with `authenticator='WORKLOAD_IDENTITY', workload_identity_provider='AZURE'`. Verified with
+snowflake-connector-python 5.2.0; Snowflake's documentation describes only the IMDS path, so
+pin the version and retest when upgrading. `examples/wif_connect.py` is the smallest working
+version.
 
 ## For the Entra administrator
 
