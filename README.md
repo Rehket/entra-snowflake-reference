@@ -12,8 +12,11 @@ Snowflake credentials. There are two flows:
 
 No password, key or client secret exists for either Snowflake sign-in.
 
-The guide explaining why each piece is shaped the way it is:
-<https://rehket.github.io/guides/entra-snowflake/>
+The guides explaining why each piece is shaped the way it is:
+
+* People (on-behalf-of): <https://rehket.github.io/guides/snowflake-obo/>
+* Automation and secret rotation: <https://rehket.github.io/guides/snowflake-secret-rotation/>
+* Roles and grants as code (DCM): <https://rehket.github.io/guides/snowflake-dcm/>
 
 ## Layout
 
@@ -21,6 +24,7 @@ The guide explaining why each piece is shaped the way it is:
 |---|---|
 | [`snowflake-oauth/`](snowflake-oauth/README.md) | Entra app registrations (Bicep), the Snowflake security integration and users (SQL), `deploy.py` to drive both, and a small Starlette + Datastar demo app that runs the on-behalf-of exchange |
 | [`kvrotate/`](kvrotate/GITHUB_ACTIONS.md) | `kvrotate.py`: rotates Entra app secrets, Snowflake key pairs and random values into Key Vault, driven by a TOML file. Standard library only, plus the Snowflake connector for key registration |
+| [`snowflake-dcm/`](snowflake-dcm/README.md) | A template repository for Snowflake roles, database roles and grants as a DCM project, planned on pull requests and deployed on merge, as managed identities |
 | [`examples/`](examples/) | The smallest working versions: a GitHub Actions workflow and a Python script that sign in to Snowflake as a managed identity. Start here to learn the flow. |
 | [`.github/workflows/kvrotate.yml`](.github/workflows/kvrotate.yml) | The hardened version: runs kvrotate as a managed identity over GitHub OIDC |
 | [`.github/workflows/test.yml`](.github/workflows/test.yml) | kvrotate's unit tests |

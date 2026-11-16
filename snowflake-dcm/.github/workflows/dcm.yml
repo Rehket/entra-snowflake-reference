@@ -1,0 +1,141 @@
+# Plans the DCM project on every pull request, and deploys it when main changes.
+#
+#   pull request         plan, as SVC_DCM_PLAN (PLAN only; cannot deploy)
+#   push to main         deploy, as SVC_DCM_DEPLOY, in the `snowflake-dcm` environment
+#   manual dispatch      plan (drift check) or deploy, from main
+#
+# Both sign in to Snowflake as Azure managed identities through workload identity
+# federation; no secret is stored anywhere. Setup: README.md.
+#
+# Copy this folder to the root of its own repository; workflows only run from the root.
+
+name: dcm
+
+on:
+  pull_request:
+    paths: [manifest.yml, "sources/**", requirements.txt, "scripts/**", .github/workflows/dcm.yml, ".github/actions/**"]
+  push:
+    branches: [main]
+    paths: [manifest.yml, "sources/**"]
+  workflow_dispatch:
+    inputs:
+      action:
+        description: plan shows changes; deploy applies them
+        type: choice
+        options: [plan, deploy]
+        default: plan
+
+permissions:
+  contents: read
+  id-token: write   # lets the job request its GitHub OIDC token
+
+concurrency:
+  group: dcm        # never plan or deploy concurrently; queue, don't cancel
+  cancel-in-progress: false
+
+env:
+  SNOWFLAKE_ACCOUNT: ${{ vars.SNOWFLAKE_ACCOUNT }}
+  AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  SNOWFLAKE_DISABLE_PLATFORM_DETECTION: "true"   # skip the connector's cloud-metadata probes
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request' || inputs.action == 'plan'
+    # GitHub-hosted by default. If your Snowflake network policy rejects GitHub's addresses,
+    # set the repository variable DCM_RUNS_ON to a self-hosted runner's labels, e.g.
+    # ["self-hosted","Linux","X64"]. Self-hosted runners on private repositories only, and
+    # prefer ephemeral ones: plan jobs run pull-request code (see the guide).
+    runs-on: ${{ fromJSON(vars.DCM_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 15
+    env:
+      AZURE_CLIENT_ID: ${{ vars.DCM_PLAN_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: ./.github/actions/snow
+
+      - name: snow dcm plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          snow dcm plan --from . --save-output -x \
+            --account "$SNOWFLAKE_ACCOUNT" --user SVC_DCM_PLAN --role DCM_PLANNER \
+            --authenticator WORKLOAD_IDENTITY --workload-identity-provider AZURE \
+            2>&1 | tee plan.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ -f out/plan_result.json ]; then
+            python scripts/plan_summary.py out/plan_result.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            { echo '### snow dcm plan output'; echo '```'; cat plan.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Upload plan
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dcm-plan-${{ github.run_id }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Clean up
+        if: always()
+        run: rm -rf "${DCM_TOKEN_DIR:-/nonexistent}" "$RUNNER_TEMP/snowflake" "$RUNNER_TEMP/venv"
+
+  deploy:
+    if: github.event_name == 'push' || inputs.action == 'deploy'
+    runs-on: ${{ fromJSON(vars.DCM_RUNS_ON || '"ubuntu-24.04"') }}
+    # The deploy identity's federated credential trusts only this environment, and the
+    # environment admits only the main branch.
+    environment: snowflake-dcm
+    timeout-minutes: 15
+    env:
+      AZURE_CLIENT_ID: ${{ vars.DCM_DEPLOY_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: ./.github/actions/snow
+
+      - name: snow dcm deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          snow dcm deploy --from . --save-output --alias "${GITHUB_SHA::12}" -x \
+            --account "$SNOWFLAKE_ACCOUNT" --user SVC_DCM_DEPLOY --role DCM_ADMIN \
+            --authenticator WORKLOAD_IDENTITY --workload-identity-provider AZURE \
+            2>&1 | tee deploy.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ -f out/deploy_result.json ]; then
+            python scripts/plan_summary.py out/deploy_result.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$rc" -ne 0 ]; then
+            { echo '### snow dcm deploy output'; echo '```'; cat deploy.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Upload deploy result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dcm-deploy-${{ github.run_id }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Clean up
+        if: always()
+        run: rm -rf "${DCM_TOKEN_DIR:-/nonexistent}" "$RUNNER_TEMP/snowflake" "$RUNNER_TEMP/venv"
