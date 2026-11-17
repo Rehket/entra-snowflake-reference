@@ -10,9 +10,12 @@
 # power to add keys to Snowflake service users. Set up only the lanes you use.
 #
 # Runs from kvrotate/ (kvrotate.py, secrets-<lane>.toml, requirements-snowflake.txt).
-#   Daily schedule:   `activate` for each lane in the KVROTATE_LANES variable (default
-#                     ["snowflake"]). DISABLED for now; uncomment `schedule:` below once the
-#                     config files have entries.
+#   Schedule (each lane in the KVROTATE_LANES variable, default ["snowflake"]):
+#     daily    activate  promotes staged values that are due; no-op otherwise
+#     monthly  rotate    new value for every entry
+#     daily    prune     disables Key Vault versions replaced >= retire_after_days ago, then
+#                        removes the keys and credentials no enabled version references
+#   DISABLED for now; uncomment `schedule:` below once the config files have entries.
 #   Manual dispatch:  lane + check | rotate | activate | prune, dry run by default
 #
 #   gh workflow run kvrotate.yml -f command=check
@@ -23,7 +26,9 @@ name: kvrotate
 
 on:
   # schedule:
-  #   - cron: "17 6 * * *"
+  #   - cron: "17 6 * * *"   # activate (the CMD expression below maps each cron to its command)
+  #   - cron: "37 6 1 * *"   # rotate
+  #   - cron: "57 6 * * *"   # prune
   workflow_dispatch:
     inputs:
       lane:
@@ -79,7 +84,11 @@ jobs:
       KVROTATE_CONFIG: secrets-${{ matrix.lane }}.toml
       # Inputs reach the shell only through env vars, never through ${{ }} inside
       # `run:`, because `only` is free text and would otherwise be script injection.
-      CMD: ${{ github.event_name == 'schedule' && 'activate' || inputs.command }}
+      CMD: >-
+        ${{ github.event_name != 'schedule' && inputs.command
+            || github.event.schedule == '37 6 1 * *' && 'rotate'
+            || github.event.schedule == '57 6 * * *' && 'prune'
+            || 'activate' }}
       ONLY: ${{ inputs.only }}
       DRY_RUN: ${{ github.event_name != 'schedule' && inputs.dry_run }}
       # Snowflake sign-in as the managed identity (snowflake lane, entries with register = true).

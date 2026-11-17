@@ -343,26 +343,40 @@ every entry it covers.
 
 ## How it runs day to day
 
-* **Daily 06:17 UTC:** `activate`, once per lane in `KVROTATE_LANES`.
-  **The schedule is commented out until the config files have entries;
-  uncomment `schedule:` in the workflow to turn it on.** If nothing is due it
-  does nothing and exits 0, so pending entries don't turn the run red. An
-  empty config file also exits 0, with a "nothing to do" warning. Staged Snowflake keys go
-  live on the first run after their `activate-at`, which can be up to 24h
-  later.
-* **Rotate:** run by hand with the dry-run box unchecked. To put it on a
-  schedule, add a second `cron` and map it to `rotate` in the workflow's
-  `CMD` expression. Keep rotation and activation on separate schedules so a
-  rotate never follows straight into its own activation.
+The schedule is commented out until the config files have entries. Uncomment
+`schedule:` in the workflow to turn it on. Each cron runs once per lane in
+`KVROTATE_LANES`, and the workflow's `CMD` expression maps each cron to its
+command:
+
+| When (UTC) | Command | What it does |
+|---|---|---|
+| Daily 06:17 | `activate` | Promotes staged values whose `activate-at` has passed. If nothing is due it exits 0, so pending entries don't turn the run red. Staged values go live on the first run after `activate-at`, up to 24h later |
+| 1st of the month, 06:37 | `rotate` | A new value for every entry. The previous one stays valid |
+| Daily 06:57 | `prune` | Disables Key Vault versions that a newer version replaced at least `retire_after_days` ago, then removes the Snowflake keys and Entra credentials no enabled version references |
+
+**`retire_after_days` is what makes unattended rotation work.** Without it,
+`prune` only releases a key after a person disables its Key Vault version, so
+scheduled rotations pile up keys. A Snowflake user then reaches its 10-key
+limit, and `rotate` refuses. With it, the grace period counts from when a
+version was **replaced**, not from when it was created. So consumers that
+cached the old value always get the full period to re-read Key Vault, however
+long the old value was current. The newest enabled version is never retired,
+and `random` entries aren't touched. Pick a period longer than your slowest
+consumer's cache or restart cycle. The examples use 7 days.
+
+* An empty config file exits 0, with a "nothing to do" warning.
+* A manual run of any command is still available, and dry runs are the
+  default. A scheduled run is never a dry run, and scheduled `prune` passes
+  `--yes`, because a runner has no terminal to answer its prompts.
+* `prune --retire-after DAYS` overrides the config for a manual run, and the
+  dry run prints both the versions it would disable and what that releases.
 * **Snowflake public keys:** for `register = true` entries kvrotate has already
   set them. For the others, download the `snowflake-public-keys-<run id>`
   artifact (kept 30 days) and send it to the Snowflake team. The keys are also
   in the run log.
-* **Prune:** run by hand. With the dry-run box unchecked the workflow passes
-  `--yes`, because a runner has no terminal to answer the prompt.
-* Runs of one lane are serialized (`concurrency: kvrotate-<lane>`). A rotate
-  started during that lane's daily activate waits for it to finish. The two
-  lanes don't share secrets, so they can run at the same time.
+* Runs of one lane are serialized (`concurrency: kvrotate-<lane>`). A scheduled
+  prune that starts while that lane's rotate is still running waits for it. The
+  two lanes don't share secrets, so they can run at the same time.
 
 ## Security notes
 
@@ -423,8 +437,8 @@ every entry it covers.
   in Key Vault, which confirms `OwnedBy` covers the appId lookup; and once the
   older Key Vault version was disabled, `prune` deleted that credential and
   kept the one Key Vault serves.
-* **Not yet exercised:** a scheduled run across `KVROTATE_LANES`, and staged
-  activation.
+* **Not yet exercised:** a scheduled run across `KVROTATE_LANES`, retirement
+  (`retire_after_days`) against a real vault, and staged activation.
 * **Verified 2026-11-11 on a self-hosted runner** (Ubuntu 24.04, az 2.91.0, OpenSSL
   3.0.13, Python 3.14.10, snowflake-connector-python 5.2.0): federated login as the
   managed identity; Key Vault and Graph token pre-fetch; `check` signing in to

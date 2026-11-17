@@ -553,6 +553,112 @@ class PruneTests(KvRotateTestCase):
 STAGED_SNOWFLAKE = SNOWFLAKE + "activate_after_days = 3\nexpire_current_after_days = 4\n"
 
 
+class RetireTests(KvRotateTestCase):
+    """prune --retire-after / retire_after_days: disable versions replaced long enough ago."""
+
+    @staticmethod
+    def info(vid, created_days_ago, enabled=True):
+        return kvrotate.VersionInfo(id=vid, enabled=enabled, created=NOW - timedelta(days=created_days_ago),
+                                    expires=None, content_type=None, tags={})
+
+    def select(self, versions, days=30):
+        return [v.id for v in kvrotate.select_versions_to_retire(versions, timedelta(days=days), NOW)]
+
+    def test_grace_period_runs_from_replacement_not_creation(self):
+        # v1 was current for 300 days and replaced 2 days ago: kept, despite its age.
+        self.assertEqual(self.select([self.info("v1", 300), self.info("v2", 2)]), [])
+        # v1 replaced 40 days ago is retired; v2 replaced 2 days ago is kept; v3 is newest.
+        self.assertEqual(self.select([self.info("v1", 300), self.info("v2", 40), self.info("v3", 2)]), ["v1"])
+
+    def test_newest_enabled_never_retired_and_disabled_versions_dont_count(self):
+        # v3 is newer but disabled, so it replaced nothing: v2 is the newest enabled version.
+        self.assertEqual(self.select([self.info("v1", 90), self.info("v2", 60), self.info("v3", 50, enabled=False)]),
+                         ["v1"])
+        self.assertEqual(self.select([self.info("v1", 90)]), [])
+        self.assertEqual(self.select([]), [])
+
+    def test_boundary_is_inclusive(self):
+        self.assertEqual(self.select([self.info("v1", 60), self.info("v2", 30)]), ["v1"])
+        self.assertEqual(self.select([self.info("v1", 60), self.info("v2", 29)]), [])
+
+    def entra_versions(self):
+        # v-old (k4) was replaced by v-new (k1) 40 days ago.
+        return [version("v-old", tags={"entra-key-id": "k4"}, created_days_ago=60),
+                version("v-new", tags={"entra-key-id": "k1"}, created_days_ago=40)]
+
+    def test_prune_retires_then_deletes_what_was_released(self):
+        self.on("ad app credential list", PruneTests.CREDS)
+        self.on("keyvault secret list-versions", self.entra_versions())
+        self.on("keyvault secret set-attributes")
+        self.on("ad app credential delete")
+        cfg = self.config(ENTRA, defaults='tags = { managed-by = "kvrotate" }\nretire_after_days = 30')
+        code, so, se, _ = self.run_main("prune", "-c", str(cfg), "--keep", "1", "--yes")
+        self.assertEqual(code, 0, se)
+        disables = [c["argv"] for c in self.calls() if c["argv"][:3] == ["keyvault", "secret", "set-attributes"]]
+        self.assertEqual(len(disables), 1)
+        self.assertTrue(self.opt(disables[0], "--id").endswith("/v-old"))
+        self.assertEqual(self.opt(disables[0], "--enabled"), "false")
+        deleted = [self.opt(c["argv"], "--key-id") for c in self.calls()
+                   if c["argv"][:4] == ["ad", "app", "credential", "delete"]]
+        self.assertIn("k4", deleted)       # released by retiring v-old
+        self.assertNotIn("k1", deleted)    # still served
+
+    def test_without_retirement_old_version_still_protects(self):
+        self.on("ad app credential list", PruneTests.CREDS)
+        self.on("keyvault secret list-versions", self.entra_versions())
+        self.on("ad app credential delete")
+        code, _, se, _ = self.run_main("prune", "-c", str(self.config(ENTRA)), "--keep", "1", "--yes")
+        self.assertEqual(code, 0, se)
+        self.assertNotIn("keyvault secret set-attributes", [" ".join(c["argv"][:3]) for c in self.calls()])
+        deleted = [self.opt(c["argv"], "--key-id") for c in self.calls()
+                   if c["argv"][:4] == ["ad", "app", "credential", "delete"]]
+        self.assertNotIn("k4", deleted)
+
+    def test_dry_run_plans_retirement_and_the_deletions_it_enables(self):
+        self.on("ad app credential list", PruneTests.CREDS)
+        self.on("keyvault secret list-versions", self.entra_versions())
+        code, so, se, _ = self.run_main("prune", "-c", str(self.config(ENTRA)), "--keep", "1",
+                                        "--retire-after", "30", "--dry-run")
+        self.assertEqual(code, 0, se)
+        writes = [c for c in self.calls() if c["argv"][:3] == ["keyvault", "secret", "set-attributes"]
+                  or c["argv"][:4] == ["ad", "app", "credential", "delete"]]
+        self.assertEqual(writes, [])
+        self.assertIn("would be disabled", so)
+        self.assertIn("v-old", so)
+        self.assertRegex(so, r"kvrotate-k4\s+keyId=k4")   # planned deletion, released by the retirement
+
+    def test_declined_confirmation_disables_nothing(self):
+        self.on("ad app credential list", PruneTests.CREDS)
+        self.on("keyvault secret list-versions", self.entra_versions())
+        with unittest.mock.patch.object(kvrotate, "confirm", return_value=False):
+            code, so, _, _ = self.run_main("prune", "-c", str(self.config(ENTRA)), "--retire-after", "30")
+        self.assertEqual(code, 0)
+        self.assertEqual([c for c in self.calls() if c["argv"][:3] == ["keyvault", "secret", "set-attributes"]], [])
+        self.assertIn("not confirmed", so)
+
+    def test_failed_disable_stops_the_entry_before_deleting(self):
+        self.on("ad app credential list", PruneTests.CREDS)
+        self.on("keyvault secret list-versions", self.entra_versions())
+        self.on("keyvault secret set-attributes", exit=1, stderr="ERROR: Forbidden")
+        code, so, _, _ = self.run_main("prune", "-c", str(self.config(ENTRA)), "--retire-after", "30", "--yes")
+        self.assertEqual(code, 1)
+        self.assertNotIn("ad app credential delete", self.cmds())
+        self.assertIn("could not disable", so)
+
+    def test_config_validation(self):
+        for defaults, body in [("retire_after_days = 0", ENTRA),
+                               ('tags = { managed-by = "kvrotate" }', ENTRA.replace(
+                                   'type = "entra-app-secret"', 'type = "entra-app-secret"\nretire_after_days = 0'))]:
+            with self.subTest(defaults=defaults):
+                with self.assertRaises(kvrotate.ConfigError) as cm:
+                    kvrotate.load_config(self.config(body, defaults=defaults))
+                self.assertTrue(any("retire_after_days must be >= 1" in e for e in cm.exception.errors), cm.exception.errors)
+        cfg = kvrotate.load_config(self.config(ENTRA.replace('type = "entra-app-secret"',
+                                                             'type = "entra-app-secret"\nretire_after_days = 5'),
+                                               defaults="retire_after_days = 9"))
+        self.assertEqual(cfg.entries[0].retire_after_days, 5)   # entry overrides defaults
+
+
 class StagedTests(KvRotateTestCase):
     def test_rotate_pushes_to_staging_and_expires_current(self):
         self.on("keyvault secret list-versions", exit=3, stderr=NOT_FOUND, contains="private-key-next")
