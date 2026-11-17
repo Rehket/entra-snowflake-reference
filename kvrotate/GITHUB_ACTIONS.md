@@ -167,8 +167,10 @@ that matters, make a custom role with `secrets/getSecret/action`,
 **If both lanes write to one vault,** assign the role on each secret instead of
 the vault (`--scope "<vault id>/secrets/<name>"`, RBAC vaults only), so neither
 identity can overwrite the other lane's secrets. The secret has to exist before
-you can assign on it, so create it first or let an administrator run the first
-rotation. Separate vaults per lane are simpler.
+you can assign on it: create it with a placeholder and disable that version
+(`az keyvault secret set-attributes --enabled false`), so nothing ever serves
+the placeholder. The first rotation adds the real value. Separate vaults per
+lane are simpler.
 
 If a vault has public network access disabled, hosted runners can't reach
 it. That's the case for a self-hosted runner inside the network.
@@ -318,11 +320,11 @@ Each step exercises one more permission. Stop at the first failure.
 | # | Run | Proves |
 |---|---|---|
 | 1 | `gh workflow run kvrotate.yml -f command=check` | federated login works; config valid; prints tenant; Snowflake sign-in as the managed identity, with user, role and each target's key pairs |
-| 2 | `-f command=activate` (dry run) | Key Vault read (`list-versions`) on every vault |
-| 3 | `-f command=rotate -f only="<a random entry in a non-prod vault>" -f dry_run=false` | Key Vault write |
-| 4 | same with a Snowflake test user without `register` | key generation; the public-key artifact appears on the run |
-| 5 | `-f command=rotate -f only="<register = true entry>" -f dry_run=false` | `ALTER USER ... ADD KEY PAIR`, sign-in with the new key, Key Vault write |
-| 6 | `-f command=prune -f only="<that entry>" -f dry_run=false` after a second rotate | `ALTER USER ... REMOVE KEY PAIR` of the key Key Vault no longer references |
+| 2 | `-f command=rotate -f only="<a random entry in a non-prod vault>" -f dry_run=false` | Key Vault write |
+| 3 | same with a Snowflake test user without `register` | key generation; the public-key artifact appears on the run |
+| 4 | `-f command=rotate -f only="<register = true entry>" -f dry_run=false` | `ALTER USER ... ADD KEY PAIR`, sign-in with the new key, Key Vault write |
+| 5 | run 4 again, then `-f command=prune -f only="<that entry>"` (dry run) | Key Vault read (`list-versions`). It reports nothing to prune: both versions are enabled, so both keys count as in use |
+| 6 | disable the older Key Vault version, then step 5 with `-f dry_run=false` | `ALTER USER ... REMOVE KEY PAIR` of the key Key Vault no longer serves |
 
 **Entra lane** (add `-f lane=entra` to each):
 
@@ -333,9 +335,10 @@ Each step exercises one more permission. Stop at the first failure.
 | 3 | `-f command=rotate -f only="<a throwaway Entra app entry>" -f dry_run=false` | Graph `addPassword`, keyId lookup, Key Vault write |
 | 4 | `-f command=prune -f only="<that entry>" -f dry_run=false` | Graph credential delete |
 
-A `rotate` dry run executes no commands, so it doesn't test permissions.
-That's why the read checks use `activate` and `prune`, whose dry runs do run
-read-only queries.
+A `rotate` dry run executes no commands, so it doesn't test permissions. An
+`activate` dry run reads Key Vault only for staged entries, and skips the rest
+without a read. That's why the read checks use `prune`, whose dry run reads
+every entry it covers.
 
 ## How it runs day to day
 
@@ -401,18 +404,22 @@ read-only queries.
 
 ## What has and hasn't been verified
 
-* **The two-lane layout hasn't been run yet.** The run below used the earlier
-  single-identity layout, whose identity also held `OwnedBy`. The snowflake
-  lane does the same steps, minus the Graph token fetch. Not yet exercised: the
-  lane matrix and per-lane environments, and a snowflake-lane identity with no
-  Graph permission at all.
+* **Snowflake lane verified 2026-11-17 on a self-hosted runner,** dispatched
+  with `lane=snowflake`, as an identity with **no Graph app role** whose only
+  Azure role assignments were Key Vault Secrets Officer on two individual
+  secrets. Verified: `check` signing in to Snowflake; the job fetched only a
+  Key Vault token; a real `random` rotation; two `rotate`s of a `register =
+  true` entry; a `prune` dry run that found nothing to remove while both
+  versions were enabled; and `prune` removing the older key once its Key Vault
+  version was disabled. Not yet exercised: the entra lane, and a scheduled run
+  across `KVROTATE_LANES`.
 * **Verified 2026-11-11 on a self-hosted runner** (Ubuntu 24.04, az 2.91.0, OpenSSL
   3.0.13, Python 3.14.10, snowflake-connector-python 5.2.0): federated login as the
   managed identity; Key Vault and Graph token pre-fetch; `check` signing in to
   Snowflake through workload identity; two real `rotate`s of a `register = true`
   entry (ADD KEY PAIR, fingerprint check, sign-in with the new key, Key Vault push);
   `prune` removing the key Key Vault no longer served. Not yet exercised in a real
-  run: `entra-app-secret` rotation under `OwnedBy`, `random`, staged activation.
+  run: `entra-app-secret` rotation under `OwnedBy`, staged activation.
 * I haven't confirmed GitHub's OIDC token lifetime. Pre-fetching tokens is a
   defensive step based on reported AADSTS700024 failures in long jobs.
 * I haven't tested whether `az ad app credential reset --id <appId>`, which

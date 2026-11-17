@@ -58,10 +58,10 @@ longer served. Users signed in to Snowflake through the demo app with Entra v2 t
 | starlette / uvicorn | 1.10.0 / 0.54.0 |
 | datastar-py / Datastar JS | 1.0.3 / 1.0.5 |
 
-That run used a single rotation identity, before kvrotate was split into a snowflake lane
-and an entra lane. Not yet exercised in a real run: the two-lane layout, kvrotate's
-`entra-app-secret` rotation under `Application.ReadWrite.OwnedBy`, the `random` type, and
-staged activation. Unit tests cover the last three.
+On 2026-11-17 kvrotate's snowflake lane did the same as an identity with no Microsoft Graph
+permission and Key Vault access on individual secrets only, and rotated a `random` value.
+Not yet exercised in a real run: the entra lane (`entra-app-secret` rotation under
+`Application.ReadWrite.OwnedBy`) and staged activation. Unit tests cover them.
 
 ## Before you use this
 
