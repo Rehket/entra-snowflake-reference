@@ -146,7 +146,7 @@ It does not own those users and can't change their roles or grants.
 | Object | Reference deployment |
 |---|---|
 | Entra: service principal for Snowflake's app `fd3f753b-eed3-462c-b6a7-a4b5bb650aad` ("Snowflake Workload Identity") | `infra/main.bicep`, `enableSnowflakeWorkloadIdentity`. One per tenant; it is the tenant's consent to Snowflake's app and requests no permissions. `deploy.py down` leaves it. |
-| Snowflake user `SVC_KVROTATE`, `TYPE = SERVICE` | `WORKLOAD_IDENTITY = (TYPE = AZURE, ISSUER = 'https://login.microsoftonline.com/<tenant>/v2.0', SUBJECT = '<object id of the rotation managed identity>')` |
+| Snowflake user `SVC_KVROTATE`, `TYPE = SERVICE` | `WORKLOAD_IDENTITY = (TYPE = AZURE, ISSUER = 'https://login.microsoftonline.com/<tenant>/v2.0', SUBJECT = '<object id of the snowflake lane's managed identity>')` |
 | Snowflake role `KVROTATE` | Granted to `SVC_KVROTATE`; rolls up to USERADMIN, not SYSADMIN, so application users can't replace service users' keys |
 | Example managed user `SVC_EXAMPLE_KEYPAIR` | `GRANT MODIFY PROGRAMMATIC AUTHENTICATION METHODS ON USER SVC_EXAMPLE_KEYPAIR TO ROLE KVROTATE` |
 
@@ -156,7 +156,7 @@ AKS-style federated token file, which works on a runner: write the job's GitHub 
 (audience `api://AzureADTokenExchange`) to a file and set `AZURE_CLIENT_ID` (the managed
 identity's client id), `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE`. The connector
 exchanges it for the managed identity's token and signs in. The job must run in the GitHub
-environment that matches the identity's federated credential (`kvrotate-prod`). Then connect
+environment that matches the identity's federated credential (`kvrotate-snowflake`). Then connect
 with `authenticator='WORKLOAD_IDENTITY', workload_identity_provider='AZURE'`. Verified with
 snowflake-connector-python 5.2.0; Snowflake's documentation describes only the IMDS path, so
 pin the version and retest when upgrading. `examples/wif_connect.py` is the smallest working
@@ -175,7 +175,7 @@ Snowflake CLI for `verify`.
 | App **Snowflake OAuth Resource** (`<prefix>-oauth-resource`) | Stands for Snowflake. URI `api://<tenant>/<prefix>-oauth-resource`, scope `session:role-any`, v2 tokens with `upn` as an optional claim. Optionally pre-authorizes the Azure CLI (testing only; `ALLOW_AZURE_CLI=false` for production). |
 | App **Snowflake OBO Demo** (`<prefix>-obo-demo`) | Example confidential client: redirect URI, scope `access_as_user`, delegated permission to the resource. |
 | Admin consent (`oauth2PermissionGrants`) | Demo → Snowflake (`session:role-any`), demo → itself, demo → Graph (`openid profile offline_access`). |
-| Owner on the demo app | The rotation managed identity (optional), so it can rotate the demo's client secret. |
+| Owner on the demo app | kvrotate's entra-lane managed identity (optional), so it can rotate the demo's client secret. Not the identity that signs in to Snowflake. |
 | Service principal for Snowflake's app | Lets managed identities get tokens for Snowflake (workload identity federation). Optional, tenant-wide. |
 
 Graph objects are tenant-level. The deployment is recorded in resource group
@@ -201,9 +201,11 @@ laptop, so it uses a client secret:
 
 * Stored only in Key Vault (`ROTATION_VAULT/ROTATION_SECRET_NAME`); the app reads the latest
   version at startup and re-reads it if Entra rejects the cached one.
-* Created and rotated by `kvrotate` (`../kvrotate`). The rotation managed identity (`ROTATOR_IDENTITY`)
-  owns the demo app and holds Graph `Application.ReadWrite.OwnedBy`, so the kvrotate GitHub
-  workflow can add new secrets to this app, and only to apps it owns. Rotation never deletes
+* Created and rotated by `kvrotate` (`../kvrotate`), in its entra lane. That lane's managed
+  identity (`ENTRA_ROTATOR_IDENTITY`) owns the demo app and holds Graph
+  `Application.ReadWrite.OwnedBy`, so the kvrotate GitHub workflow can add new secrets to this
+  app, and only to apps it owns. It is a different identity from the one that signs in to
+  Snowflake (`SNOWFLAKE_ROTATOR_IDENTITY`), so neither holds both Graph and Snowflake rights. Rotation never deletes
   old secrets; `kvrotate prune` does, keeping the one Key Vault references.
 
 ## Demo app

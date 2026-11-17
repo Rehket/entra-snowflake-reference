@@ -760,12 +760,16 @@ class ConfigAndDryRunTests(KvRotateTestCase):
         self.assertEqual(code, 2)
         self.assertIn("matches no entry", se)
 
-    def test_example_config_is_valid(self):
-        cfg = kvrotate.load_config(Path(__file__).resolve().parent / "secrets.example.toml")
-        self.assertEqual(len(cfg.entries), 4)
+    def test_example_configs_are_valid(self):
+        here = Path(__file__).resolve().parent
+        cfg = kvrotate.load_config(here / "secrets-snowflake.example.toml")
+        self.assertEqual([e.type for e in cfg.entries], ["snowflake-keypair", "snowflake-keypair", "random"])
         self.assertTrue(cfg.entries[0].staged)
         self.assertTrue(cfg.entries[1].settings.register)
         self.assertEqual(cfg.snowflake.user, "SVC_KVROTATE")
+        cfg = kvrotate.load_config(here / "secrets-entra.example.toml")
+        self.assertEqual([e.type for e in cfg.entries], ["entra-app-secret"])
+        self.assertIsNone(cfg.snowflake)   # the Graph identity never signs in to Snowflake
 
 
 # --------------------------------------------------------------------------- Snowflake registration

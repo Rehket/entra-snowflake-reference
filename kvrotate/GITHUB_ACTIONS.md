@@ -1,23 +1,34 @@
-# Running kvrotate from GitHub Actions as a managed identity
+# Running kvrotate from GitHub Actions as managed identities
 
-`.github/workflows/kvrotate.yml` (at the repository root; it runs from `kvrotate/`) runs kvrotate on a GitHub-hosted runner as a
-user-assigned managed identity. No Azure secret is stored in GitHub. GitHub
+`.github/workflows/kvrotate.yml` (at the repository root; it runs from `kvrotate/`) runs kvrotate on a GitHub-hosted runner as
+user-assigned managed identities. No Azure secret is stored in GitHub. GitHub
 issues the job an OIDC token, Entra trusts that token through a **federated
 credential on the managed identity**, and `azure/login` turns it into an `az`
 session. kvrotate itself is unchanged; it still just expects `az login` to
 have happened.
 
+The workflow has two **lanes**. Each has its own GitHub environment, its own
+managed identity and its own config file, and holds only the permissions its
+secret types need:
+
 ```
-GitHub job (environment: kvrotate-prod)
-  │  OIDC token  iss=https://token.actions.githubusercontent.com
-  │              sub=repo:<owner>@<owner id>/<repo>@<repo id>:environment:kvrotate-prod
+snowflake lane: GitHub job (environment: kvrotate-snowflake), config secrets-snowflake.toml
+  │  OIDC token  sub=repo:<owner>@<owner id>/<repo>@<repo id>:environment:kvrotate-snowflake
   ▼
-Entra ID ── federated credential on mi-eus2-kvrotate matches iss+sub+aud ──► access tokens as mi-eus2-kvrotate
-  │
-  ├─► Key Vault data plane   (Key Vault Secrets Officer on each vault)
-  ├─► Microsoft Graph        (Application.ReadWrite.OwnedBy + owner of each Entra app)
-  └─► Snowflake              (token for Snowflake's Entra app; signs in as the automation user)
+Entra ID ── federated credential on mi-eus2-kvrotate-snowflake ──► tokens as that identity
+  ├─► Key Vault data plane   (Key Vault Secrets Officer on its vaults or secrets)
+  └─► Snowflake              (token for Snowflake's Entra app; signs in as SVC_KVROTATE)
+
+entra lane: GitHub job (environment: kvrotate-entra), config secrets-entra.toml
+  │  OIDC token  sub=repo:<owner>@<owner id>/<repo>@<repo id>:environment:kvrotate-entra
+  ▼
+Entra ID ── federated credential on mi-eus2-kvrotate-entra ──► tokens as that identity
+  ├─► Key Vault data plane   (Key Vault Secrets Officer on its vaults or secrets)
+  └─► Microsoft Graph        (Application.ReadWrite.OwnedBy + owner of each Entra app)
 ```
+
+Set up only the lanes you use. If you only rotate Snowflake key pairs, you
+never create the entra lane, and no identity gets a Graph permission.
 
 A hosted runner is not an Azure resource, so it can't *have* a managed
 identity. It can only exchange its GitHub token for one. The alternative,
@@ -26,37 +37,62 @@ self-hosted runners on an Azure VM with the identity attached
 that runner use the identity. Don't use it unless you need private networking
 to the vaults.
 
-## What the identity needs
+## Two identities
 
-| kvrotate does | Permission | Granted by |
-|---|---|---|
-| `secret set`, `list-versions`, `download`, `set-attributes` | **Key Vault Secrets Officer** on each vault (RBAC vaults), or access policy `get list set` | Owner / User Access Administrator on the vault |
-| `ad app credential reset --append / list / delete` | Graph app role **Application.ReadWrite.OwnedBy**, plus the identity is an **owner** of each app registration | Privileged Role Administrator or Global Administrator (app role); app owner or Application Administrator (ownership) |
-| same, with `object = "sp"` | as above, but owner of the **service principal** | same |
-| `snowflake-keypair`, `random` | Key Vault only | none beyond Key Vault |
-| `snowflake-keypair` with `register = true` | Snowflake: a `TYPE = SERVICE` user whose `WORKLOAD_IDENTITY` subject is the identity's **object (principal) ID**, with a role holding **MODIFY PROGRAMMATIC AUTHENTICATION METHODS** on each target user. Entra: a service principal for Snowflake's app `fd3f753b-eed3-462c-b6a7-a4b5bb650aad` in the tenant | Snowflake USERADMIN; Entra Application Administrator (once per tenant) |
+kvrotate can run every secret type as one identity, from one config file. Don't,
+unless you've weighed what that identity becomes. It would hold all of these at
+once:
 
-`OwnedBy` limits writes to apps the identity owns. Per Microsoft's permissions
-reference, it still lets the identity **list every application and service
-principal in the tenant**, and to create new applications (which it then owns).
-Tell your security reviewers.
+* **Graph `Application.ReadWrite.OwnedBy`.** Writes are limited to apps the
+  identity owns, but per Microsoft's permissions reference it can **list every
+  application and service principal in the tenant**, and create new
+  applications (which it then owns).
+* **`MODIFY PROGRAMMATIC AUTHENTICATION METHODS` on Snowflake service users.**
+  It can add its own key to each of them and sign in as that user.
+* **Write access to every vault holding either kind of secret.**
+
+Anyone who gets that identity, through a workflow change merged to `main`, a
+compromised runner, or a stray federated credential, gets all three. Getting the
+Graph permission approved also needs a Privileged Role Administrator or Global
+Administrator, and that approval would then hold up the Snowflake rotation too.
+
+Split by permission, not by tool. The two lanes run the same kvrotate code:
+
+| Lane | Secret types | Identity holds | Doesn't hold |
+|---|---|---|---|
+| `snowflake` | `snowflake-keypair`, `random` | Key Vault on its vaults; a Snowflake service user | Any Graph permission |
+| `entra` | `entra-app-secret` | Key Vault on its vaults; Graph `OwnedBy`, owner of each app | Any Snowflake user |
+
+`random` values need only Key Vault, so they go in the lane without Graph.
+
+## What each identity needs
+
+| Lane | kvrotate does | Permission | Granted by |
+|---|---|---|---|
+| both | `secret set`, `list-versions`, `download`, `set-attributes` | **Key Vault Secrets Officer** on each of the lane's vaults (RBAC vaults), or access policy `get list set` | Owner / User Access Administrator on the vault |
+| `snowflake` | `snowflake-keypair` with `register = true` | Snowflake: a `TYPE = SERVICE` user whose `WORKLOAD_IDENTITY` subject is the identity's **object (principal) ID**, with a role holding **MODIFY PROGRAMMATIC AUTHENTICATION METHODS** on each target user. Entra: a service principal for Snowflake's app `fd3f753b-eed3-462c-b6a7-a4b5bb650aad` in the tenant | Snowflake USERADMIN; Entra Application Administrator (once per tenant) |
+| `snowflake` | `snowflake-keypair` without `register`, `random` | Key Vault only | none beyond Key Vault |
+| `entra` | `ad app credential reset --append / list / delete` | Graph app role **Application.ReadWrite.OwnedBy**, plus the identity is an **owner** of each app registration | Privileged Role Administrator or Global Administrator (app role); app owner or Application Administrator (ownership) |
+| `entra` | same, with `object = "sp"` | as above, but owner of the **service principal** | same |
 
 ## Setup
 
-Run these as someone who can create identities and role assignments. The
-Graph step needs Privileged Role Administrator or Global Administrator.
+Run these once per lane, as someone who can create identities and role
+assignments. Steps 4 and 5 are for the entra lane only and need Privileged
+Role Administrator or Global Administrator. Step 6 is for the snowflake lane only.
 
 ### 1. Values
 
 ```bash
+LANE=snowflake                   # or entra; run the whole setup once per lane you use
 LOC=eastus2                      # Azure location for -l (`az account list-locations -o table`)
 REGION=eus2                      # short code used in names; `-l eus2` would be rejected
 NAME=kvrotate
-RG=rg-${REGION}-${NAME}          # rg-<region>-<name>: rg-eus2-kvrotate
-MI=mi-${REGION}-${NAME}          # mi-<region>-<name>: mi-eus2-kvrotate
+RG=rg-${REGION}-${NAME}          # rg-<region>-<name>: rg-eus2-kvrotate, shared by both lanes
+MI=mi-${REGION}-${NAME}-${LANE}  # mi-eus2-kvrotate-snowflake, mi-eus2-kvrotate-entra
 GH_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner)   # run inside the repo; case-sensitive owner/repo
-echo "$GH_REPO"                  # check it before going on: a wrong value fails steps 2 and 6
-GH_ENV=kvrotate-prod             # must match `environment:` in the workflow
+echo "$GH_REPO"                  # check it before going on: a wrong value fails steps 2 and 7
+GH_ENV=kvrotate-${LANE}          # the workflow uses environment kvrotate-<lane>
 
 az group create -n $RG -l $LOC
 az identity create -g $RG -n $MI -l $LOC
@@ -98,8 +134,10 @@ Immutable subjects use numeric IDs, so a renamed repository, or a deleted one
 recreated under the same name, can't inherit the identity.
 
 The subject is tied to the **environment**, not a branch. Only jobs that
-declare `environment: kvrotate-prod` can become the identity, and the branch
-policy above limits that to `main`.
+declare `environment: kvrotate-snowflake` can become the snowflake lane's
+identity, and the branch policy above limits that to `main`. Each identity gets
+exactly one federated credential, for its own lane's environment. A second
+credential trusting the other lane's environment would undo the split.
 
 **Check your plan.** Deployment branch policies on *private* repositories need
 GitHub Pro, Team or Enterprise. On a Free private repository the environment
@@ -109,7 +147,7 @@ GitHub-hosted runners, or accept that every writer is trusted.
 
 ### 3. Key Vault
 
-For each vault in `secrets.toml`:
+For each vault in the lane's config file (`secrets-$LANE.toml`):
 
 ```bash
 KV=kv-example-apps
@@ -126,10 +164,19 @@ that matters, make a custom role with `secrets/getSecret/action`,
 `secrets/readMetadata/action`, `secrets/setSecret/action` and
 `secrets/update/action` instead.
 
+**If both lanes write to one vault,** assign the role on each secret instead of
+the vault (`--scope "<vault id>/secrets/<name>"`, RBAC vaults only), so neither
+identity can overwrite the other lane's secrets. The secret has to exist before
+you can assign on it, so create it first or let an administrator run the first
+rotation. Separate vaults per lane are simpler.
+
 If a vault has public network access disabled, hosted runners can't reach
 it. That's the case for a self-hosted runner inside the network.
 
-### 4. Graph app role (needs Privileged Role Administrator)
+### 4. Graph app role (entra lane only; needs Privileged Role Administrator)
+
+Skip this for the snowflake lane. Its identity needs no Graph permission, and
+the workflow doesn't request a Graph token for it.
 
 You can't grant Graph application permissions to a managed identity in the
 portal, so use the API:
@@ -145,14 +192,14 @@ az rest --uri "https://graph.microsoft.com/v1.0/servicePrincipals/$MI_OID/appRol
   --query "value[].appRoleId" -o tsv     # should list 18a4783c-866b-4cc7-a460-3d5e5662c884
 ```
 
-### 5. Make the identity an owner of each Entra app
+### 5. Make the identity an owner of each Entra app (entra lane only)
 
 List the `entra-app-secret` entries:
 
 ```bash
 python3.14 -c 'import sys,tomllib
 for s in tomllib.load(open(sys.argv[1],"rb"))["secret"]:
-    if s["type"]=="entra-app-secret": print(s["app_id"], s.get("object","app"))' secrets.toml
+    if s["type"]=="entra-app-secret": print(s["app_id"], s.get("object","app"))' secrets-entra.toml
 ```
 
 Then for each one:
@@ -170,27 +217,47 @@ az rest --method POST --uri "https://graph.microsoft.com/v1.0/servicePrincipals/
   --body "{\"@odata.id\":\"https://graph.microsoft.com/v1.0/directoryObjects/$MI_OID\"}"
 ```
 
-Adding an app to `secrets.toml` later means repeating this step for it.
+Adding an app to `secrets-entra.toml` later means repeating this step for it.
 Otherwise its rotation fails with a Graph 403 and the other entries still
 run.
 
-### 6. GitHub variables
+### 6. Snowflake service user (snowflake lane only)
+
+For `register = true` entries, kvrotate signs in to Snowflake as a service user
+that trusts this lane's identity. `snowflake-oauth/sql/11_automation_user.sql`
+creates it, with `subject` set to `$MI_OID` (the object ID, not the client ID),
+and grants the `KVROTATE` role `MODIFY PROGRAMMATIC AUTHENTICATION METHODS` on
+each target user. `snowflake-oauth/deploy.py` runs it when
+`SNOWFLAKE_ROTATOR_IDENTITY` and `AUTOMATION_USER` are set. Put the user and
+role in the `[snowflake]` table of `secrets-snowflake.toml`.
+
+Never point this user at the entra lane's identity.
+
+### 7. GitHub variables
 
 ```bash
 gh variable set AZURE_CLIENT_ID --env $GH_ENV --body "$MI_CLIENT_ID"
 gh variable set AZURE_TENANT_ID --env $GH_ENV --body "$TENANT_ID"
 ```
 
-These are **variables**, not secrets. The IDs aren't sensitive, and keeping
-them as variables leaves them readable in logs for troubleshooting.
+These are **environment** variables, so each lane's environment names its own
+identity. They're **variables**, not secrets. The IDs aren't sensitive, and
+keeping them as variables leaves them readable in logs for troubleshooting.
+
+If you set up both lanes and want both on the daily schedule, set the
+repository variable `KVROTATE_LANES` (default `["snowflake"]`):
+
+```bash
+gh variable set KVROTATE_LANES --body '["snowflake","entra"]'
+```
 
 **On a public repository, run logs are public.** `check` prints the tenant and
 subscription; `rotate` and `prune` log vault names, app IDs, Snowflake users and
 key fingerprints, and the step summary repeats them. None are secrets, but
 together they map your estate. Run this workflow from a private repository.
 
-Commit `kvrotate/secrets.toml` (copy `secrets.example.toml`; it holds no secret
-values) and the workflow to `main`. Scheduled workflows only run from the default branch.
+Commit `kvrotate/secrets-$LANE.toml` (copy `secrets-$LANE.example.toml`; it
+holds no secret values) and the workflow to `main`. Scheduled workflows only run from the default branch.
 
 ## Where the job runs
 
@@ -222,7 +289,7 @@ allowed to access Snowflake`). Two fixes:
 With `register = true`, kvrotate adds the public key to the Snowflake user
 itself as a named key pair (`ALTER USER ... ADD KEY PAIR`, the method Snowflake
 recommends over the legacy `RSA_PUBLIC_KEY` / `RSA_PUBLIC_KEY_2` properties),
-signed in as the automation user (`[snowflake]` in `secrets.toml`). The old key
+signed in as the automation user (`[snowflake]` in `secrets-snowflake.toml`). The old key
 keeps working until `prune` removes it.
 Nothing is handed to a Snowflake team and no Snowflake credential is stored
 anywhere.
@@ -246,30 +313,37 @@ than the workflow writing it once.
 
 Each step exercises one more permission. Stop at the first failure.
 
+**Snowflake lane** (`-f lane=snowflake` is the default):
+
 | # | Run | Proves |
 |---|---|---|
-| 1 | `gh workflow run kvrotate.yml -f command=check` | federated login works; config valid; prints tenant |
+| 1 | `gh workflow run kvrotate.yml -f command=check` | federated login works; config valid; prints tenant; Snowflake sign-in as the managed identity, with user, role and each target's key pairs |
 | 2 | `-f command=activate` (dry run) | Key Vault read (`list-versions`) on every vault |
-| 3 | `-f command=prune` (dry run) | Graph read of each owned app's credentials |
-| 4 | `-f command=rotate -f only="<a random entry in a non-prod vault>" -f dry_run=false` | Key Vault write |
-| 5 | same with a throwaway Entra app entry | Graph `addPassword`, keyId lookup, Key Vault write |
-| 6 | same with a Snowflake test user | key generation; the public-key artifact appears on the run |
-| 6a | `-f command=check` with a `[snowflake]` table | Snowflake sign-in as the managed identity; prints user, role and each target's key pairs |
-| 6b | `-f command=rotate -f only="<register = true entry>" -f dry_run=false` | `ALTER USER ... ADD KEY PAIR`, sign-in with the new key, Key Vault write |
-| 6c | `-f command=prune -f only="<that entry>" -f dry_run=false` after a second rotate | `ALTER USER ... REMOVE KEY PAIR` of the key Key Vault no longer references |
-| 7 | `-f command=prune -f only="<that Entra entry>" -f dry_run=false` | Graph credential delete |
+| 3 | `-f command=rotate -f only="<a random entry in a non-prod vault>" -f dry_run=false` | Key Vault write |
+| 4 | same with a Snowflake test user without `register` | key generation; the public-key artifact appears on the run |
+| 5 | `-f command=rotate -f only="<register = true entry>" -f dry_run=false` | `ALTER USER ... ADD KEY PAIR`, sign-in with the new key, Key Vault write |
+| 6 | `-f command=prune -f only="<that entry>" -f dry_run=false` after a second rotate | `ALTER USER ... REMOVE KEY PAIR` of the key Key Vault no longer references |
+
+**Entra lane** (add `-f lane=entra` to each):
+
+| # | Run | Proves |
+|---|---|---|
+| 1 | `-f command=check` | federated login as the entra identity; config valid |
+| 2 | `-f command=prune` (dry run) | Graph read of each owned app's credentials |
+| 3 | `-f command=rotate -f only="<a throwaway Entra app entry>" -f dry_run=false` | Graph `addPassword`, keyId lookup, Key Vault write |
+| 4 | `-f command=prune -f only="<that entry>" -f dry_run=false` | Graph credential delete |
 
 A `rotate` dry run executes no commands, so it doesn't test permissions.
-That's why steps 2 and 3 use `activate` and `prune`, whose dry runs do run
+That's why the read checks use `activate` and `prune`, whose dry runs do run
 read-only queries.
 
 ## How it runs day to day
 
-* **Daily 06:17 UTC:** `activate`. **The schedule is commented out until
-  `secrets.toml` has entries; uncomment `schedule:` in the workflow to turn it
-  on.** If nothing is due it does nothing and exits 0, so pending entries
-  don't turn the run red. An empty `secrets.toml` also exits 0, with a
-  "nothing to do" warning. Staged Snowflake keys go
+* **Daily 06:17 UTC:** `activate`, once per lane in `KVROTATE_LANES`.
+  **The schedule is commented out until the config files have entries;
+  uncomment `schedule:` in the workflow to turn it on.** If nothing is due it
+  does nothing and exits 0, so pending entries don't turn the run red. An
+  empty config file also exits 0, with a "nothing to do" warning. Staged Snowflake keys go
   live on the first run after their `activate-at`, which can be up to 24h
   later.
 * **Rotate:** run by hand with the dry-run box unchecked. To put it on a
@@ -282,15 +356,19 @@ read-only queries.
   in the run log.
 * **Prune:** run by hand. With the dry-run box unchecked the workflow passes
   `--yes`, because a runner has no terminal to answer the prompt.
-* Runs are serialized (`concurrency: kvrotate`). A rotate started during the
-  daily activate waits for it to finish.
+* Runs of one lane are serialized (`concurrency: kvrotate-<lane>`). A rotate
+  started during that lane's daily activate waits for it to finish. The two
+  lanes don't share secrets, so they can run at the same time.
 
 ## Security notes
 
-* **Blast radius.** The identity can overwrite any secret in the listed vaults
-  and add or remove credentials on every app it owns. Anyone who can get a
-  workflow change onto `main` can use it. Require reviews on `main`, and add
-  CODEOWNERS for `.github/workflows/`, `kvrotate.py` and `secrets.toml`.
+* **Blast radius, per lane.** The snowflake lane's identity can overwrite
+  secrets in its vaults and add keys to the Snowflake users it's granted on.
+  The entra lane's identity can overwrite secrets in its vaults, add or remove
+  credentials on every app it owns, and read the tenant's app registrations.
+  Neither can do the other's job. Anyone who can get a workflow change onto
+  `main` can use both. Require reviews on `main`, and add CODEOWNERS for
+  `.github/workflows/`, `kvrotate.py` and `secrets-*.toml`.
 * **Don't add `pull_request` or `pull_request_target` triggers** to this
   workflow. The environment's branch policy would block them, but don't rely
   on that alone.
@@ -310,10 +388,12 @@ read-only queries.
 |---|---|
 | `AADSTS70021` / `AADSTS700213: No matching federated identity record found` | Subject mismatch. The error shows the subject GitHub sent; compare it with step 2. Usual causes: the credential uses `repo:<owner>/<repo>` but GitHub sends the immutable `repo:<owner>@<id>/<repo>@<id>` form (step 2), owner/repo casing, environment name, or the job is missing `environment:`. |
 | `AADSTS700016` / app not found | `AZURE_CLIENT_ID` holds the object ID instead of the client ID. |
-| `AADSTS700024: client assertion is not within its valid time range` | GitHub's token expired before `az` used it. The workflow fetches Key Vault and Graph tokens right after login to prevent this. If you add steps that call other Azure resources later, fetch those tokens up front too. |
+| `AADSTS700024: client assertion is not within its valid time range` | GitHub's token expired before `az` used it. The workflow fetches the tokens its lane uses right after login to prevent this. If you add steps that call other Azure resources later, fetch those tokens up front too. |
 | Key Vault `Forbidden` | Missing role or access policy, or the role assignment hasn't propagated (allow a few minutes). |
 | Graph `Authorization_RequestDenied` on `credential reset` | Identity isn't an owner of that app (step 5), or the app role (step 4) isn't granted yet. |
 | `--only does not apply to check` | Clear the `only` field when running `check`. |
+| A scheduled entra run fails at Azure login with an empty `client-id` | The lane is in `KVROTATE_LANES`, but its environment or variables don't exist. Remove it from the list, or finish its setup. |
+| Graph `Authorization_RequestDenied` on a snowflake-lane run | An `entra-app-secret` entry is in `secrets-snowflake.toml`. Move it to `secrets-entra.toml`; don't give the snowflake identity a Graph role. |
 | Snowflake `Azure attestation failed ... deadline has elapsed` | The connector fell back to the VM metadata endpoint: `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID` or `AZURE_TENANT_ID` is missing from the job's env. |
 | Snowflake `AADSTS500011` resource not found | Snowflake's Entra app has no service principal in the tenant. |
 | Snowflake workload identity sign-in rejected | `SUBJECT` must be the identity's object (principal) ID, not its client ID; `ISSUER` must end in `/v2.0`. |
@@ -321,6 +401,11 @@ read-only queries.
 
 ## What has and hasn't been verified
 
+* **The two-lane layout hasn't been run yet.** The run below used the earlier
+  single-identity layout, whose identity also held `OwnedBy`. The snowflake
+  lane does the same steps, minus the Graph token fetch. Not yet exercised: the
+  lane matrix and per-lane environments, and a snowflake-lane identity with no
+  Graph permission at all.
 * **Verified 2026-11-11 on a self-hosted runner** (Ubuntu 24.04, az 2.91.0, OpenSSL
   3.0.13, Python 3.14.10, snowflake-connector-python 5.2.0): federated login as the
   managed identity; Key Vault and Graph token pre-fetch; `check` signing in to

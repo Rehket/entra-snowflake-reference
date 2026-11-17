@@ -1,12 +1,22 @@
-# Runs kvrotate as a user-assigned managed identity, using GitHub OIDC and a
-# federated credential (no stored Azure secret). One-time setup: GITHUB_ACTIONS.md.
+# Runs kvrotate as user-assigned managed identities, using GitHub OIDC and federated
+# credentials (no stored Azure secret). One-time setup: kvrotate/GITHUB_ACTIONS.md.
 #
-# Runs from kvrotate/ (kvrotate.py, secrets.toml, requirements-snowflake.txt).
-#   Daily schedule:   `activate` (promotes staged values that are due; no-op otherwise)
-#                     DISABLED for now; uncomment `schedule:` below once secrets.toml has entries.
-#   Manual dispatch:  check | rotate | activate | prune, dry run by default
+# Two lanes, each with its own GitHub environment, managed identity and config file:
+#   snowflake  environment kvrotate-snowflake, secrets-snowflake.toml
+#              Snowflake key pairs and random values. Key Vault and Snowflake; no Graph permission.
+#   entra      environment kvrotate-entra, secrets-entra.toml
+#              Entra app client secrets. Key Vault and Graph Application.ReadWrite.OwnedBy.
+# Keeping them apart means no single identity holds both the tenant-wide Graph read and the
+# power to add keys to Snowflake service users. Set up only the lanes you use.
+#
+# Runs from kvrotate/ (kvrotate.py, secrets-<lane>.toml, requirements-snowflake.txt).
+#   Daily schedule:   `activate` for each lane in the KVROTATE_LANES variable (default
+#                     ["snowflake"]). DISABLED for now; uncomment `schedule:` below once the
+#                     config files have entries.
+#   Manual dispatch:  lane + check | rotate | activate | prune, dry run by default
 #
 #   gh workflow run kvrotate.yml -f command=check
+#   gh workflow run kvrotate.yml -f lane=entra -f command=check
 #   gh workflow run kvrotate.yml -f command=rotate -f only="session-signing-key" -f dry_run=false
 
 name: kvrotate
@@ -16,6 +26,11 @@ on:
   #   - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
+      lane:
+        description: Which identity and config file to run as
+        type: choice
+        options: [snowflake, entra]
+        default: snowflake
       command:
         description: kvrotate command
         type: choice
@@ -34,33 +49,40 @@ permissions:
   contents: read
   id-token: write   # lets azure/login request the GitHub OIDC token
 
-concurrency:
-  group: kvrotate   # never two rotations at once; queue, don't cancel
-  cancel-in-progress: false
-
 jobs:
   kvrotate:
+    strategy:
+      fail-fast: false
+      matrix:
+        # A dispatch runs the chosen lane. A scheduled run activates every lane in KVROTATE_LANES
+        # (a JSON list), so a lane that isn't set up never runs and fails.
+        lane: ${{ fromJSON(github.event_name == 'schedule' && (vars.KVROTATE_LANES || '["snowflake"]') || format('["{0}"]', inputs.lane)) }}
+    concurrency:
+      group: kvrotate-${{ matrix.lane }}   # never two runs of one lane at once; queue, don't cancel
+      cancel-in-progress: false
     # GitHub-hosted by default (ships az and OpenSSL 3; has /dev/shm for kvrotate's temp files).
     # Set the repository variable KVROTATE_RUNS_ON to a JSON label list, e.g.
     # ["self-hosted","snowflake-egress"], to run where Snowflake's network policy already allows
     # the traffic. Self-hosted runners only on PRIVATE repositories. See GITHUB_ACTIONS.md.
     runs-on: ${{ fromJSON(vars.KVROTATE_RUNS_ON || '"ubuntu-24.04"') }}
-    # The federated credential's subject is <sub_claim_prefix>:environment:kvrotate-prod
-    # (repo:<owner>@<owner id>/<repo>@<repo id> for repositories with immutable subjects),
-    # so only jobs in this environment can become the managed identity.
-    environment: kvrotate-prod
+    # Each lane's identity has one federated credential, subject
+    # <sub_claim_prefix>:environment:kvrotate-<lane> (repo:<owner>@<owner id>/<repo>@<repo id>
+    # for repositories with immutable subjects), so only jobs in that lane's environment can
+    # become it. AZURE_CLIENT_ID is an environment variable, so each lane gets its own identity.
+    environment: kvrotate-${{ matrix.lane }}
     timeout-minutes: 30
     defaults:
       run:
         working-directory: kvrotate
     env:
-      KVROTATE_CONFIG: secrets.toml
+      LANE: ${{ matrix.lane }}
+      KVROTATE_CONFIG: secrets-${{ matrix.lane }}.toml
       # Inputs reach the shell only through env vars, never through ${{ }} inside
       # `run:`, because `only` is free text and would otherwise be script injection.
       CMD: ${{ github.event_name == 'schedule' && 'activate' || inputs.command }}
       ONLY: ${{ inputs.only }}
       DRY_RUN: ${{ github.event_name != 'schedule' && inputs.dry_run }}
-      # Snowflake sign-in as the managed identity (snowflake-keypair entries with register = true).
+      # Snowflake sign-in as the managed identity (snowflake lane, entries with register = true).
       # The connector exchanges the GitHub OIDC token in this file for the identity's Entra token;
       # kvrotate rewrites the file with a fresh GitHub token before every Snowflake sign-in.
       # AZURE_FEDERATED_TOKEN_FILE is set per job by the "Per-job credential directories" step.
@@ -94,6 +116,7 @@ jobs:
         run: if [ -x "$HOME/.local/bin/az" ]; then echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
 
       - name: Install the Snowflake connector
+        if: matrix.lane == 'snowflake'
         # Only snowflake-keypair entries with register = true import it. This job can mint OIDC
         # tokens and write to Key Vault, so every package (dependencies too) is pinned by hash.
         # A per-job venv keeps packages from persisting on a self-hosted runner between jobs.
@@ -106,7 +129,9 @@ jobs:
       - name: Tool versions
         run: |
           python --version
-          python -c "import snowflake.connector as s; print('snowflake-connector-python', s.__version__)"
+          if [ "$LANE" = snowflake ]; then
+            python -c "import snowflake.connector as s; print('snowflake-connector-python', s.__version__)"
+          fi
           az version --query '"azure-cli"' -o tsv
           openssl version
 
@@ -117,14 +142,17 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           allow-no-subscriptions: true             # kvrotate only uses the Key Vault data plane and Graph
 
-      - name: Pre-fetch Key Vault and Graph tokens
+      - name: Pre-fetch tokens
         # az exchanges GitHub's short-lived OIDC token for an Entra token the first
         # time each resource is used. Doing it now, while the GitHub token is fresh,
         # avoids AADSTS700024 ("client assertion is not within its valid time range")
         # partway through a long run. Prints expiry times only, never the tokens.
+        # Only the entra lane uses Graph; the snowflake lane's identity has no Graph permission.
         run: |
           az account get-access-token --resource https://vault.azure.net --query expiresOn -o tsv
-          az account get-access-token --resource-type ms-graph --query expiresOn -o tsv
+          if [ "$LANE" = entra ]; then
+            az account get-access-token --resource-type ms-graph --query expiresOn -o tsv
+          fi
 
       - name: kvrotate ${{ env.CMD }}
         shell: bash
@@ -159,7 +187,7 @@ jobs:
 
       - name: Upload Snowflake public keys
         # Public keys aren't secret. Hand this artifact to the Snowflake team.
-        if: always() && env.CMD == 'rotate'
+        if: always() && env.CMD == 'rotate' && matrix.lane == 'snowflake'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: snowflake-public-keys-${{ github.run_id }}

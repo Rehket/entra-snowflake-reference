@@ -141,12 +141,17 @@ def user_token(scope: str, attempts: int = 12) -> str:
 
 # --------------------------------------------------------------------------- Entra
 
-def rotator_principal_id(cfg: dict[str, str]) -> str:
-    if not cfg.get("ROTATOR_IDENTITY"):
+def rotator_principal_id(cfg: dict[str, str], key: str) -> str:
+    """Object ID of the managed identity named by `key` (<resource group>/<name>), or ""."""
+    if not cfg.get(key):
         return ""
-    rg, name = cfg["ROTATOR_IDENTITY"].split("/", 1)
+    if cfg.get("ENTRA_ROTATOR_IDENTITY") and cfg["ENTRA_ROTATOR_IDENTITY"] == cfg.get("SNOWFLAKE_ROTATOR_IDENTITY"):
+        log("WARNING: ENTRA_ROTATOR_IDENTITY and SNOWFLAKE_ROTATOR_IDENTITY are the same identity. It will "
+            "hold Graph Application.ReadWrite.OwnedBy (tenant-wide read) and the power to add keys to "
+            "Snowflake service users. Use two; see kvrotate/GITHUB_ACTIONS.md, \"Two identities\".")
+    rg, name = cfg[key].split("/", 1)
     oid = az_json(["identity", "show", "-g", rg, "-n", name, "--query", "principalId"])
-    log(f"rotation identity {name}: object id {oid}")
+    log(f"{key} {name}: object id {oid}")
     return oid
 
 
@@ -154,7 +159,7 @@ def entra_up(cfg: dict[str, str]) -> None:
     if cfg["DEPLOY_DEMO_APP"].lower() == "true" and not cfg.get("ROTATION_VAULT"):
         sys.exit("DEPLOY_DEMO_APP=true needs ROTATION_VAULT: the demo app's client secret lives only in "
                  "Key Vault. Set it to a vault you can write to, or set DEPLOY_DEMO_APP=false.")
-    rotator_oid = rotator_principal_id(cfg) if cfg.get("ROTATOR_IDENTITY") else ""
+    rotator_oid = rotator_principal_id(cfg, "ENTRA_ROTATOR_IDENTITY")
 
     log(f"resource group {cfg['RESOURCE_GROUP']} (holds deployment history only)")
     if az_json(["group", "exists", "-n", cfg["RESOURCE_GROUP"]]) and not owns_resource_group(cfg):
@@ -302,9 +307,9 @@ def snowflake_up(cfg: dict[str, str]) -> None:
     if cfg.get("AUTOMATION_USER"):
         if not o.get("wifServicePrincipalId"):
             sys.exit("AUTOMATION_USER needs ENABLE_WORKLOAD_IDENTITY=true and `deploy.py entra-up` first")
-        subject = rotator_principal_id(cfg)
+        subject = rotator_principal_id(cfg, "SNOWFLAKE_ROTATOR_IDENTITY")
         if not subject:
-            sys.exit("AUTOMATION_USER needs ROTATOR_IDENTITY (the managed identity that signs in as it)")
+            sys.exit("AUTOMATION_USER needs SNOWFLAKE_ROTATOR_IDENTITY (the managed identity that signs in as it)")
         log(f"automation user {cfg['AUTOMATION_USER']}: signs in as managed identity {subject}")
         run(["snow", "sql", *snow_args(cfg), "-f", str(ROOT / "sql" / "11_automation_user.sql"),
              "-D", f"user={cfg['AUTOMATION_USER']}", "-D", f"role={cfg['AUTOMATION_ROLE']}",
