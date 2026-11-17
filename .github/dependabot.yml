@@ -1,12 +1,17 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    # Each directory's .github/workflows. snowflake-dcm/ is a template meant to be copied to the
+    # root of its own repository, so its workflow pins are scanned separately.
+    directories:
+      - /
+      - /snowflake-dcm
     schedule:
       interval: weekly
   - package-ecosystem: uv
     directory: /snowflake-oauth/app
     schedule:
       interval: weekly
-# kvrotate/requirements-snowflake.txt is hash-locked with uv pip compile; regenerate it by hand
-# (command in the file's header) so a person reviews every changed hash.
+# kvrotate/requirements-snowflake.txt and snowflake-dcm/requirements.txt are hash-locked with
+# uv pip compile; regenerate them by hand (command in each file's header) so a person reviews
+# every changed hash.
