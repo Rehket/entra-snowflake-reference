@@ -1,0 +1,50 @@
+manifest_version: 2
+type: DCM_PROJECT
+
+default_target: PROD
+
+targets:
+  PROD:
+    account_identifier: "<org>-<account>"
+    project_name: "DCM.PROJECTS.ACCESS_CONTROL"
+    project_owner: "DCM_ADMIN"
+    templating_config: PROD
+
+# The access model lives here, as data. sources/ turns it into DEFINE and GRANT statements.
+#
+# Removing an entry is a real change: on the next deploy, DCM drops the roles and databases
+# that entry produced and revokes its grants. Always read the plan before merging.
+templating:
+  defaults:
+    # Every functional role is granted to this role, so administrators can use it.
+    role_parent: SYSADMIN
+
+    # Databases and their schemas. Each schema gets two database roles:
+    #   <SCHEMA>_READ   usage, and select on every current and future table and view
+    #   <SCHEMA>_WRITE  READ plus create table/view, and insert/update/delete/truncate
+    databases:
+      - name: SANDBOX
+        comment: Example database for the access model.
+        schemas:
+          - name: RAW
+            comment: Data as loaded.
+          - name: CURATED
+            comment: Cleaned data for analysis.
+
+    # Functional roles: what people and services are given.
+    #   read / write  <DATABASE>.<SCHEMA> entries from `databases` above
+    #   granted_to    roles that receive this role, e.g. a role SCIM created from an Entra group
+    roles:
+      - name: ANALYST
+        comment: Reads curated data.
+        read: [SANDBOX.CURATED]
+        write: []
+        granted_to: []
+      - name: DATA_ENGINEER
+        comment: Loads and transforms data.
+        read: []
+        write: [SANDBOX.RAW, SANDBOX.CURATED]
+        granted_to: []
+
+  configurations:
+    PROD: {}

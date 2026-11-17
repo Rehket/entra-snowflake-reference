@@ -1,7 +1,8 @@
 # Smallest working workflow: a GitHub Actions job signs in to Snowflake as an Azure managed
 # identity. Copy it to .github/workflows/ to use it. (Files in examples/ never run.)
 #
-# One-time setup, in order (details: kvrotate/GITHUB_ACTIONS.md and the guide):
+# One-time setup, in order (details: kvrotate/GITHUB_ACTIONS.md and
+#   https://rehket.github.io/guides/snowflake-secret-rotation/workload-identity/):
 #   1. A user-assigned managed identity.
 #   2. A GitHub environment `snowflake-prod`, limited to the main branch.
 #   3. A federated credential on the identity for subject
@@ -14,7 +15,7 @@
 #      SNOWFLAKE_ACCOUNT, SNOWFLAKE_USER.
 #
 # GitHub-hosted runners connect from shared addresses. If your Snowflake network policy rejects
-# them (error 390422), see "Network policies" in the guide.
+# them (error 390422), see "Network policies" on that page.
 #
 # Hardening this leaves out, all in .github/workflows/kvrotate.yml: actions pinned to commit
 # SHAs, the connector and its dependencies pinned by hash, a per-job venv and credential

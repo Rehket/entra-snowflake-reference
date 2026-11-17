@@ -1,0 +1,40 @@
+name: Set up Snowflake CLI for workload identity
+description: >
+  Per-job directories, the hash-locked Snowflake CLI in a per-job venv, and a fresh GitHub OIDC
+  token in the file the connector exchanges for the managed identity's Entra token.
+
+runs:
+  using: composite
+  steps:
+    - name: Per-job directories
+      # On a self-hosted runner, snow would otherwise read the machine user's ~/.snowflake
+      # (and its connections). The token goes in a fresh 0700 directory in memory, not at a
+      # path another local user could predict.
+      shell: bash
+      run: |
+        echo "SNOWFLAKE_HOME=$RUNNER_TEMP/snowflake" >> "$GITHUB_ENV"
+        mkdir -p -m 700 "$RUNNER_TEMP/snowflake"
+        token_dir=$(mktemp -d /dev/shm/dcm.XXXXXXXX)
+        echo "DCM_TOKEN_DIR=$token_dir" >> "$GITHUB_ENV"
+        echo "AZURE_FEDERATED_TOKEN_FILE=$token_dir/azure-federated-token" >> "$GITHUB_ENV"
+
+    - name: Install the Snowflake CLI
+      shell: bash
+      run: |
+        python -m venv "$RUNNER_TEMP/venv"
+        "$RUNNER_TEMP/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+          --require-hashes --no-deps -r requirements.txt
+        echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+    - name: Fetch the GitHub OIDC token
+      # GitHub's token lasts minutes, so fetch it right before snow runs. Never printed.
+      shell: bash
+      run: |
+        set -euo pipefail
+        umask 077
+        tmp=$(mktemp "$DCM_TOKEN_DIR/token.XXXXXXXX")
+        curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=api://AzureADTokenExchange" \
+          | python -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["value"])' > "$tmp"
+        mv "$tmp" "$AZURE_FEDERATED_TOKEN_FILE"
+        snow --version
