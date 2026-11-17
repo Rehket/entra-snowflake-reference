@@ -330,10 +330,11 @@ Each step exercises one more permission. Stop at the first failure.
 
 | # | Run | Proves |
 |---|---|---|
-| 1 | `-f command=check` | federated login as the entra identity; config valid |
-| 2 | `-f command=prune` (dry run) | Graph read of each owned app's credentials |
+| 1 | `-f command=check` | federated login as the entra identity; config valid. Passes even before the Graph app role is granted |
+| 2 | `-f command=prune` (dry run) | Graph read of each owned app's credentials. Fails with `Insufficient privileges` until the app role (step 4) is granted, even though the identity owns the app |
 | 3 | `-f command=rotate -f only="<a throwaway Entra app entry>" -f dry_run=false` | Graph `addPassword`, keyId lookup, Key Vault write |
-| 4 | `-f command=prune -f only="<that entry>" -f dry_run=false` | Graph credential delete |
+| 4 | run 3 again, then `-f command=prune -f only="<that entry>"` (dry run) | Nothing to delete while both Key Vault versions are enabled |
+| 5 | disable the older Key Vault version, then step 4 with `-f dry_run=false` | Graph credential delete of the credential Key Vault no longer serves |
 
 A `rotate` dry run executes no commands, so it doesn't test permissions. An
 `activate` dry run reads Key Vault only for staged entries, and skips the rest
@@ -393,10 +394,10 @@ every entry it covers.
 | `AADSTS700016` / app not found | `AZURE_CLIENT_ID` holds the object ID instead of the client ID. |
 | `AADSTS700024: client assertion is not within its valid time range` | GitHub's token expired before `az` used it. The workflow fetches the tokens its lane uses right after login to prevent this. If you add steps that call other Azure resources later, fetch those tokens up front too. |
 | Key Vault `Forbidden` | Missing role or access policy, or the role assignment hasn't propagated (allow a few minutes). |
-| Graph `Authorization_RequestDenied` on `credential reset` | Identity isn't an owner of that app (step 5), or the app role (step 4) isn't granted yet. |
+| Graph `Insufficient privileges to complete the operation` or `Authorization_RequestDenied` on `credential list` or `credential reset` | The app role (step 4) isn't granted, or hasn't reached new tokens yet (allow a few minutes), or the identity isn't an owner of that app (step 5). Ownership alone isn't enough: without the app role even `credential list` on an owned app fails. |
 | `--only does not apply to check` | Clear the `only` field when running `check`. |
 | A scheduled entra run fails at Azure login with an empty `client-id` | The lane is in `KVROTATE_LANES`, but its environment or variables don't exist. Remove it from the list, or finish its setup. |
-| Graph `Authorization_RequestDenied` on a snowflake-lane run | An `entra-app-secret` entry is in `secrets-snowflake.toml`. Move it to `secrets-entra.toml`; don't give the snowflake identity a Graph role. |
+| Graph `Insufficient privileges` or `Authorization_RequestDenied` on a snowflake-lane run | An `entra-app-secret` entry is in `secrets-snowflake.toml`. Move it to `secrets-entra.toml`; don't give the snowflake identity a Graph role. |
 | Snowflake `Azure attestation failed ... deadline has elapsed` | The connector fell back to the VM metadata endpoint: `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID` or `AZURE_TENANT_ID` is missing from the job's env. |
 | Snowflake `AADSTS500011` resource not found | Snowflake's Entra app has no service principal in the tenant. |
 | Snowflake workload identity sign-in rejected | `SUBJECT` must be the identity's object (principal) ID, not its client ID; `ISSUER` must end in `/v2.0`. |
@@ -411,20 +412,26 @@ every entry it covers.
   Key Vault token; a real `random` rotation; two `rotate`s of a `register =
   true` entry; a `prune` dry run that found nothing to remove while both
   versions were enabled; and `prune` removing the older key once its Key Vault
-  version was disabled. Not yet exercised: the entra lane, and a scheduled run
-  across `KVROTATE_LANES`.
+  version was disabled.
+* **Entra lane verified 2026-11-17 on the same runner,** as a second identity
+  owning a throwaway app with no permissions, with Key Vault access on one
+  secret only. Before the Graph app role was granted, `check` passed (Entra
+  issued a Graph token with no roles in it) and a `prune` dry run failed with
+  `Insufficient privileges`. After granting `Application.ReadWrite.OwnedBy`:
+  a `prune` dry run read the app's credentials; two `rotate`s each created a
+  credential through `az ad app credential reset --id <appId>` and stored it
+  in Key Vault, which confirms `OwnedBy` covers the appId lookup; and once the
+  older Key Vault version was disabled, `prune` deleted that credential and
+  kept the one Key Vault serves.
+* **Not yet exercised:** a scheduled run across `KVROTATE_LANES`, and staged
+  activation.
 * **Verified 2026-11-11 on a self-hosted runner** (Ubuntu 24.04, az 2.91.0, OpenSSL
   3.0.13, Python 3.14.10, snowflake-connector-python 5.2.0): federated login as the
   managed identity; Key Vault and Graph token pre-fetch; `check` signing in to
   Snowflake through workload identity; two real `rotate`s of a `register = true`
   entry (ADD KEY PAIR, fingerprint check, sign-in with the new key, Key Vault push);
-  `prune` removing the key Key Vault no longer served. Not yet exercised in a real
-  run: `entra-app-secret` rotation under `OwnedBy`, staged activation.
+  `prune` removing the key Key Vault no longer served.
 * I haven't confirmed GitHub's OIDC token lifetime. Pre-fetching tokens is a
   defensive step based on reported AADSTS700024 failures in long jobs.
-* I haven't tested whether `az ad app credential reset --id <appId>`, which
-  looks the app up by `appId` before calling `addPassword`, works under
-  `OwnedBy` alone. Microsoft's docs say it should. Validation step 5 is the
-  test.
 * I'm assuming the `ubuntu-24.04` hosted image still ships `az`. The "Tool
   versions" step fails early if it doesn't.
