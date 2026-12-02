@@ -43,6 +43,13 @@ def describe(entry):
         ):
             if change["attribute_name"] != "project":
                 lines.append(("~", f"{change['attribute_name']} = {change.get('value')!r}"))
+        elif change.get("kind") == "changed":
+            # An existing object's attribute differs, e.g. drift made by hand.
+            lines.append(("~", f"{change.get('attribute_name')}: "
+                               f"{change.get('prev_value')!r} -> {change.get('value')!r}"))
+        elif change.get("kind") not in ("set", "collection"):
+            # Never hide a change this script doesn't understand; show it raw.
+            lines.append(("?", json.dumps(change, sort_keys=True)[:300]))
     return header, lines
 
 

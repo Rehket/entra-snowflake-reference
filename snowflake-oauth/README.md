@@ -120,12 +120,14 @@ two users:
 | administrator user (existing) | unchanged | ACCOUNTADMIN etc. | Snowsight, password+MFA / SSO |
 | `<NAME>_APP` (`sql/10_app_user.sql`) | their Entra UPN | their normal roles, no ACCOUNTADMIN / SECURITYADMIN / USERADMIN / ORGADMIN | the application only (no password) |
 
-Verified in the reference account after the cutover:
+Verified in the reference account after the cutover (2026-11-30, with ANALYST as the `_APP`
+user's only working role):
 
 ```
-current_user()            JANE_DOE_APP
-current_role()            SYSADMIN
-current_available_roles() SYSADMIN, PUBLIC, SNOWFLAKE_LEARNING_ROLE
+current_user()                      JANE_DOE_APP
+current_role()                      ANALYST
+current_available_roles()           ANALYST, PUBLIC, SNOWFLAKE_LEARNING_ROLE
+is_role_in_session('ACCOUNTADMIN')  FALSE
 ```
 
 Alternatives considered: `DEFAULT_SECONDARY_ROLES = ()` on admins (affects all their
@@ -224,7 +226,7 @@ Tokens themselves are never displayed or logged.
 | Symptom | Cause |
 |---|---|
 | `Invalid OAuth access token` (390303) | Issuer or audience mismatch. Compare `iss`/`aud` from `deploy.py verify` with `DESC SECURITY INTEGRATION`. |
-| `The user ... could not be found` / mapping failure | No user whose LOGIN_NAME/EMAIL equals the token's `upn`. |
+| `Incorrect username or password was specified` (390100) on an OAuth sign-in | No user whose LOGIN_NAME/EMAIL equals the token's `upn`. `LOGIN_HISTORY` shows the OAuth sign-in with no `USER_NAME`. |
 | Application session lands on the administrator user | That user's LOGIN_NAME (or EMAIL, with EMAIL_ADDRESS mapping) equals the UPN; move it to the `_APP` user. |
 | Managed identity: `Azure attestation failed ... deadline has elapsed` | No IMDS (e.g. GitHub runner); use the federated token file variables above. |
 | Managed identity: `AADSTS500011` resource not found | Snowflake's app has no service principal in the tenant (`enableSnowflakeWorkloadIdentity`). |
@@ -232,7 +234,7 @@ Tokens themselves are never displayed or logged.
 | `Invalid OAuth access token` right after switching token version | Clients still hold a cached token of the old version (up to ~90 min), or the integration still has the old issuer/audience. |
 | `AADSTS65001` consent required | Consent grant missing or not yet propagated (minutes). |
 | `AADSTS7000215` invalid client secret | Secret rotated or expired; the demo app re-reads Key Vault automatically. |
-| Anything else | `deploy.py verify` compares the token's claims with the integration on failure. `sql/03_verify_token.sql` gives Snowflake's own verdict, but puts the token in query history. |
+| Anything else | `deploy.py verify` compares the token's claims with the integration on failure. `sql/03_verify_token.sql` gives Snowflake's own verdict; it sends a live token in a statement (query history masked it when we checked). |
 
 ## Sources
 

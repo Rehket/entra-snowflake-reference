@@ -353,9 +353,9 @@ def verify(cfg: dict[str, str]) -> None:
 def diagnose_token(cfg: dict[str, str], c: dict) -> None:
     """Compare the token's claims with the integration, without sending the token anywhere.
 
-    SYSTEM$VERIFY_EXTERNAL_OAUTH_TOKEN would explain more, but it takes the token inside the
-    SQL text, so the token lands in query history, readable there until it expires. That's
-    left to a person to run deliberately (sql/03_verify_token.sql).
+    SYSTEM$VERIFY_EXTERNAL_OAUTH_TOKEN would explain more, but it takes a live token inside the
+    SQL text. Snowflake masked the argument in query history when we checked (2026-11-30), but
+    sending a credential stays a person's deliberate choice (sql/03_verify_token.sql).
     """
     log("sign-in failed; comparing the token's claims with the integration (DESC, as admin)")
     out = run(["snow", "sql", *snow_args(cfg), "--format", "json", "-q",
@@ -380,8 +380,8 @@ def diagnose_token(cfg: dict[str, str], c: dict) -> None:
         print(f"    {'ok  ' if ok else 'FAIL'} {name}: token {have!r}, integration {want!r}")
     if all(ok for *_, ok in checks):
         print(f"    claims match; is there a user whose {cfg['USER_MAPPING_ATTRIBUTE']} equals the upn?")
-    print("    For Snowflake's own verdict, an admin can run sql/03_verify_token.sql. It puts the token")
-    print("    in query history, so run it deliberately: anyone who can read that history can use the token until it expires.")
+    print("    For Snowflake's own verdict, an admin can run sql/03_verify_token.sql. It sends a live token")
+    print("    in a statement, so run it deliberately; check that query history masks it in your account.")
 
 
 # --------------------------------------------------------------------------- teardown / status

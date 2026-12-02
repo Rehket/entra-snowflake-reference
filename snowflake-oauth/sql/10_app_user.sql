@@ -17,7 +17,7 @@
 -- No password is set: this user can only sign in through External OAuth (and SSO, if the
 -- account adds it later). All of the person's normal roles go here; only admin roles don't.
 --
---   snow sql -f sql/10_app_user.sql -D "user=JANE_APP" -D "upn=jane@contoso.com" -D "role=SYSADMIN"
+--   snow sql -f sql/10_app_user.sql -D "user=JANE_APP" -D "upn=jane@contoso.com" -D "role=ANALYST"
 --
 -- Runs as USERADMIN (create user) and SECURITYADMIN (grant a system-defined role). Metadata only.
 -- ===========================================================================================

@@ -123,11 +123,17 @@ def claims(token: str) -> dict:
     return json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
 
 
+def cached_accounts(s: dict) -> list[dict]:
+    """This session's account(s) in the token cache, which every user of this confidential client
+    shares. get_accounts() only filters by username, so match the exact account (oid.tid) here."""
+    if not s.get("account"):
+        return []
+    return [a for a in ENTRA.app.get_accounts() if a.get("home_account_id") == s["account"]]
+
+
 def app_token(s: dict) -> str:
     """The signed-in user's token for THIS app's API (the OBO assertion), refreshed if needed."""
-    # get_accounts() only filters by username; match the exact account (oid.tid) ourselves,
-    # since the token cache is shared by every user of this confidential client.
-    accounts = [a for a in ENTRA.app.get_accounts() if a.get("home_account_id") == s.get("account")]
+    accounts = cached_accounts(s)
     if not accounts:
         raise PermissionError("not signed in")
     r = ENTRA.call("acquire_token_silent", [CFG["APP_SCOPE"]], account=accounts[0])
@@ -220,7 +226,7 @@ async def callback(request: Request):
 
 async def logout(request: Request):
     s = sess(request)
-    for a in ENTRA.app.get_accounts(home_account_id=s.get("account")) if s.get("account") else []:
+    for a in cached_accounts(s):
         ENTRA.app.remove_account(a)
     SESSIONS.pop(request.session.get("sid", ""), None)
     request.session.clear()
