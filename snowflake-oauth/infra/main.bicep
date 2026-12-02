@@ -32,7 +32,7 @@ param deployDemoApp bool = true
 @description('Redirect URI of the demo app (must match app/.env REDIRECT_URI).')
 param demoRedirectUri string = 'http://localhost:8000/auth/callback'
 
-@description('Object ID of the identity that rotates the demo app\'s client secret (e.g. the kvrotate managed identity). It is added as an owner of the demo app, which together with Graph Application.ReadWrite.OwnedBy lets it add and remove that app\'s secrets and nothing else\'s. Empty = no rotation owner.')
+@description('Object ID of the identity that rotates the demo app\'s client secret (the kvrotate entra lane\'s managed identity, never the one that signs in to Snowflake). It is added as an owner of the demo app, which together with Graph Application.ReadWrite.OwnedBy lets it add and remove that app\'s secrets and nothing else\'s. Empty = no rotation owner.')
 param rotatorPrincipalId string = ''
 
 @description('Entra access token version for Snowflake tokens. 2: issuer https://login.microsoftonline.com/<tenant>/v2.0, audience = the resource app\'s client ID, upn added as an optional claim. 1: issuer https://sts.windows.net/<tenant>/, audience = the identifier URI, upn included by default.')

@@ -8,7 +8,7 @@ must already be signed in with ``az login``; kvrotate never handles auth.
 Usage
 -----
     kvrotate.py check    -c secrets.toml
-    kvrotate.py rotate   -c secrets.toml [--only NAME_OR_VAULT/NAME ...] [--dry-run]
+    kvrotate.py rotate   -c secrets.toml [--only NAME_OR_VAULT/NAME ...] [--due] [--dry-run]
     kvrotate.py activate -c secrets.toml [--only ...] [--dry-run]
     kvrotate.py prune    -c secrets.toml [--only ...] [--keep N] [--dry-run] [--yes]
     add -v before the command for debug logging
@@ -19,6 +19,13 @@ check     Validate the config, confirm az/openssl are on PATH, confirm
           user and role (changes nothing).
 rotate    Generate a new value for every selected entry and push it. A failure
           on one entry does not stop the others. Exits 1 if any entry failed.
+          With --due, rotate only entries whose rotate_after_days has passed
+          since their newest Key Vault version (live or staged) was created;
+          entries without rotate_after_days, and staged entries whose value
+          awaits activation, are skipped. Run it daily: a scheduler that
+          skips a run (GitHub drops scheduled runs under load) then only
+          delays rotation by a day, where a monthly "rotate everything" job
+          would wait a month.
 activate  Promote staged values (see "Delayed activation") whose activate-at
           time has passed into the live secret.
 prune     Entra entries: delete password credentials whose displayName starts
@@ -32,9 +39,19 @@ prune     Entra entries: delete password credentials whose displayName starts
           version (live or staged) references. If a key Key Vault serves is
           not ACTIVE in Snowflake, prune removes nothing and reports a failure
           (run rotate).
+          With retire_after_days (or --retire-after DAYS), prune first disables
+          Key Vault versions that a newer enabled version replaced at least
+          that many days ago, so what they hold is released without a person
+          disabling them. The grace period counts from replacement, not from
+          creation. The newest enabled version is never disabled. This
+          applies to every type, random included; set retire_after_days = 0
+          on an entry whose old versions must stay readable (an encryption
+          key with data sealed under old versions), which also overrides
+          --retire-after.
 
 --dry-run prints planned actions and exact commands (secret values are never
-known or shown) and changes nothing. For rotate it runs no commands at all;
+known or shown) and changes nothing. For rotate it runs no commands at all
+(with --due, only the read-only version listing that decides what is due);
 for prune and activate it runs read-only queries (credential list,
 secret list-versions) so the plan reflects real state.
 
@@ -47,6 +64,9 @@ Config schema
     tags = { managed-by = "kvrotate" }     # merged into every secret's tags
     activate_after_days = 0                # default for entries; 0 = push live immediately
     expire_current_after_days = 3          # default for staged entries; see below
+    retire_after_days = 7                  # prune disables versions replaced >= N days ago (unset = never)
+    rotate_after_days = 30                 # rotate --due rotates entries whose newest version is >= N days old
+                                           # (unset = never); must be < the entry's expires_in_days
 
     [[secret]]                             # common fields, every type:
     vault = "kv-name"                      # or "https://kv-name.vault.azure.net"
@@ -56,6 +76,8 @@ Config schema
     activate_after_days = 3                # optional, overrides defaults (0 disables staging)
     expire_current_after_days = 3          # optional, >= activate_after_days
     staged_name = "secret-name-next"       # optional, default "{name}-next"
+    retire_after_days = 7                  # optional, overrides defaults; 0 = never retire this entry
+    rotate_after_days = 30                 # optional, overrides defaults
 
     type = "entra-app-secret":   app_id (GUID), expires_in_days, object = "app" | "sp" (default "app")
     type = "snowflake-keypair":  svc_username, key_bits (default 2048), register (default false);
@@ -382,12 +404,18 @@ class Defaults:
     tags: dict[str, str] = field(default_factory=dict)
     activate_after_days: int = 0
     expire_current_after_days: int | None = None
+    retire_after_days: int | None = None
+    rotate_after_days: int | None = None
 
     @staticmethod
     def check(v: dict[str, Any]) -> list[str]:
         errs = []
         if "entra_keep" in v and v["entra_keep"] < 1:
             errs.append("entra_keep must be >= 1")
+        if v.get("retire_after_days") is not None and v["retire_after_days"] < 1:
+            errs.append("retire_after_days must be >= 1")
+        if v.get("rotate_after_days") is not None and v["rotate_after_days"] < 1:
+            errs.append("rotate_after_days must be >= 1")
         if "activate_after_days" in v and v["activate_after_days"] < 0:
             errs.append("activate_after_days must be >= 0")
         if v.get("expire_current_after_days") is not None and v["expire_current_after_days"] < 0:
@@ -404,6 +432,8 @@ class _EntryCommon:
     activate_after_days: int | None = None
     expire_current_after_days: int | None = None
     staged_name: str | None = None
+    retire_after_days: int | None = None   # Entry: None = never, 0 = never even with --retire-after
+    rotate_after_days: int | None = None
 
 
 @dataclass
@@ -417,6 +447,8 @@ class Entry:
     activate_after_days: int = 0
     expire_current_after_days: int | None = None
     staged_name: str | None = None
+    retire_after_days: int | None = None   # Entry: None = never, 0 = never even with --retire-after
+    rotate_after_days: int | None = None
 
     @property
     def label(self) -> str:
@@ -576,9 +608,23 @@ def load_config(path: Path) -> Config:
             if common.staged_name is not None:
                 errors.append(f"{where}: staged_name requires activate_after_days > 0")
 
+        retire = common.retire_after_days if common.retire_after_days is not None else d.retire_after_days
+        if retire is not None and retire < 0:
+            errors.append(f"{where}: retire_after_days must be >= 1, or 0 to never retire this entry")
+
+        rotate_after = common.rotate_after_days if common.rotate_after_days is not None else d.rotate_after_days
+        expires_in = getattr(settings, "expires_in_days", None)
+        if rotate_after is not None and rotate_after < 1:
+            errors.append(f"{where}: rotate_after_days must be >= 1")
+        elif rotate_after is not None and expires_in is not None and rotate_after + max(activate, 0) >= expires_in:
+            errors.append(f"{where}: rotate_after_days ({rotate_after}) + activate_after_days ({max(activate, 0)}) "
+                          f"must be < expires_in_days ({expires_in}), or the value expires before "
+                          f"rotate --due replaces it")
+
         entry = Entry(index=i, vault=vault or common.vault, name=common.name, type=common.type,
                       tags=common.tags, settings=settings, activate_after_days=max(activate, 0),
-                      expire_current_after_days=expire, staged_name=staged_name)
+                      expire_current_after_days=expire, staged_name=staged_name,
+                      retire_after_days=retire, rotate_after_days=rotate_after)
 
         # Tag budget: the largest tag set any version of this entry will carry.
         user = set(d.tags) | set(common.tags)
@@ -814,7 +860,8 @@ def list_versions(vault: str, name: str) -> list[VersionInfo]:
     infos = []
     for v in versions:
         attrs = v.get("attributes") or {}
-        infos.append(VersionInfo(id=v.get("id", ""), enabled=bool(attrs.get("enabled", True)),
+        vid = v.get("id", "")
+        infos.append(VersionInfo(id=vid, enabled=bool(attrs.get("enabled", True)) and vid not in _RETIRED,
                                  created=parse_time(attrs.get("created")),
                                  expires=parse_time(attrs.get("expires")),
                                  content_type=v.get("contentType"), tags=v.get("tags") or {}))
@@ -835,10 +882,87 @@ def kv_secret_names(entry: Entry) -> list[str]:
     return [entry.name, entry.staged_name] if entry.staged else [entry.name]
 
 
+def rotation_due(entry: Entry, now: datetime) -> tuple[bool, str]:
+    """Whether rotate --due should rotate the entry now, and why (shown in the summary).
+
+    The clock runs from the newest version's rotated-at tag (creation time when it has none), across
+    the live and staged secrets: activate copies rotated-at to the live version, so a staged entry
+    is measured from when it was rotated, not when its value went live.
+    """
+    if entry.rotate_after_days is None:
+        return False, "no rotate_after_days"
+    versions = {n: list_versions(entry.vault, n) for n in kv_secret_names(entry)}
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    if entry.staged and versions[entry.staged_name]:
+        staged = max(versions[entry.staged_name], key=lambda v: v.created or epoch)
+        if staged.enabled:
+            return False, f"staged value activates {staged.tags.get('activate-at', '?')}"
+    stamps = [parse_time(v.tags.get("rotated-at")) or v.created for vs in versions.values() for v in vs]
+    stamps = [t for t in stamps if t is not None]
+    if not stamps:
+        return True, "no version yet"
+    due_at = max(stamps) + timedelta(days=entry.rotate_after_days)
+    if now >= due_at:
+        return True, f"due since {kv_time(due_at)}"
+    return False, f"due {kv_time(due_at)}"
+
+
 def enabled_tag_values(entry: Entry, tag: str) -> set[str]:
     """`tag` values on every enabled version of the entry's live and staged secrets."""
     return {v.tags[tag] for n in kv_secret_names(entry) for v in list_versions(entry.vault, n)
             if v.enabled and v.tags.get(tag)}
+
+
+# Version ids this prune run disabled, or in a dry run would disable. list_versions reports them
+# as disabled, so the rest of prune sees the state retirement leaves behind: a dry run's plan
+# matches the real run, and a real run isn't misled by a read that lags the write.
+_RETIRED: set[str] = set()
+
+
+def select_versions_to_retire(versions: list[VersionInfo], retire_after: timedelta,
+                              now: datetime) -> list[VersionInfo]:
+    """Enabled versions that the next newer enabled version replaced at least `retire_after` ago.
+
+    The grace period runs from replacement, not creation: a version that was current for months
+    still gets the full period after a rotation, because consumers may have cached it until then.
+    The newest enabled version has no replacement, so it is never selected. Versions without a
+    creation time can't be placed in order and are kept.
+    """
+    dated = sorted((v for v in versions if v.enabled and v.created is not None), key=lambda v: v.created)
+    return [older for older, newer in zip(dated, dated[1:]) if now - newer.created >= retire_after]
+
+
+def retire_old_versions(entry: Entry, ctx: Context, days: int, assume_yes: bool) -> Result | None:
+    """Disable the entry's versions replaced at least `days` ago, releasing what they hold.
+
+    Returns a Result only when it stops the entry (not confirmed, or a disable failed); None means
+    carry on with the type's prune.
+    """
+    doomed = [(n, v) for n in kv_secret_names(entry)
+              for v in select_versions_to_retire(list_versions(entry.vault, n), timedelta(days=days), ctx.now)]
+    if not doomed:
+        return None
+    out(f"{entry.label}: {len(doomed)} Key Vault version(s) replaced at least {days} day(s) ago "
+        f"would be disabled, releasing what they hold:")
+    cmds = []
+    for n, v in doomed:
+        out(f"  - {n} version {v.version} (created {kv_time(v.created)})")
+        cmds.append(["keyvault", "secret", "set-attributes", "--id", v.id, "--enabled", "false"])
+    if ctx.dry_run:
+        for cmd in cmds:
+            out(f"    {fmt_cmd('az', az_argv(cmd, capture_json=False))}")
+        _RETIRED.update(v.id for _, v in doomed)
+        return None
+    if not assume_yes and not confirm(f"Disable these {len(doomed)} Key Vault version(s)? [y/N] "):
+        return Result(entry.label, "skipped", "not confirmed")
+    for (n, v), cmd in zip(doomed, cmds):
+        try:
+            run_az(cmd, capture_json=False)
+        except AzError as e:
+            return Result(entry.label, "failed", f"could not disable {n} version {v.version}: {e}")
+        _RETIRED.add(v.id)
+        log.info("disabled %s version %s (replaced at least %d day(s) ago)", n, v.version, days)
+    return None
 
 
 def push_landed(entry: Entry, tag: str, value: str) -> bool | None:
@@ -1722,6 +1846,17 @@ def cmd_rotate(args) -> int:
     results = []
     for e in entries:
         handler = REGISTRY[e.type]
+        if args.due:
+            try:
+                due, why = rotation_due(e, ctx.now)
+            except KvRotateError as err:
+                log.error("%s: %s", e.label, err)
+                results.append(Result(e.label, "failed", f"could not tell whether rotation is due: {err}"))
+                continue
+            if not due:
+                results.append(Result(e.label, "skipped", f"not due ({why})"))
+                continue
+            log.info("%s: rotation due (%s)", e.label, why)
         if ctx.dry_run:
             out(f"[dry-run] rotate {e.label} ({e.type})")
             for line in plan_entry(handler, e, ctx):
@@ -1763,13 +1898,26 @@ def cmd_activate(args) -> int:
 def cmd_prune(args) -> int:
     cfg, entries, ctx = _load(args)
     keep = args.keep if args.keep is not None else cfg.defaults.entra_keep
+    _RETIRED.clear()
     results = []
     for e in entries:
         prune = getattr(REGISTRY[e.type], "prune", None)
-        if prune is None:
-            log.info("%s: type %s has nothing to prune; skipped", e.label, e.type)
+        # 0 on the entry opts it out of retirement, even when --retire-after is given.
+        retire_days = None if e.retire_after_days == 0 else (
+            args.retire_after if args.retire_after is not None else e.retire_after_days)
+        if prune is None and retire_days is None:
+            log.info("%s: type %s has nothing to prune and retirement is off; skipped", e.label, e.type)
             continue
         try:
+            if retire_days is not None:
+                stopped = retire_old_versions(e, ctx, retire_days, args.yes)
+                if stopped is not None:
+                    results.append(stopped)
+                    continue
+            if prune is None:
+                results.append(Result(e.label, "ok", f"Key Vault versions only (type {e.type} holds no "
+                                                     f"credential elsewhere)"))
+                continue
             results.append(prune(e, ctx, keep, args.yes))
         except KvRotateError as err:
             log.error("%s: %s", e.label, err)
@@ -1853,18 +2001,24 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--dry-run", action="store_true", help="print the plan; change nothing")
 
     common(sub.add_parser("check", help="validate config and environment"), only=False, dry=False)
-    common(sub.add_parser("rotate", help="generate and push new values"))
+    rot = sub.add_parser("rotate", help="generate and push new values")
+    common(rot)
+    rot.add_argument("--due", action="store_true",
+                     help="only entries whose rotate_after_days has passed (for a daily schedule)")
     common(sub.add_parser("activate", help="promote due staged values to live"))
-    pr = sub.add_parser("prune", help="delete old Entra credentials")
+    pr = sub.add_parser("prune", help="remove old Entra credentials and Snowflake key pairs")
     common(pr)
 
     def positive(v: str) -> int:
         n = int(v)
         if n < 1:
-            raise argparse.ArgumentTypeError("--keep must be >= 1")
+            raise argparse.ArgumentTypeError("must be >= 1")
         return n
 
     pr.add_argument("--keep", type=positive, help="keep newest N (default: defaults.entra_keep)")
+    pr.add_argument("--retire-after", type=positive, metavar="DAYS",
+                    help="first disable Key Vault versions replaced at least DAYS ago "
+                         "(default: retire_after_days; unset = never)")
     pr.add_argument("--yes", action="store_true", help="don't ask for confirmation")
     return p
 

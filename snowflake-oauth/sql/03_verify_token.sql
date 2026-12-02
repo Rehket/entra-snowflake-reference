@@ -11,8 +11,9 @@
 --   Or paste it into a Snowsight worksheet you delete afterwards.
 --
 -- Output explains which check failed: issuer, audience, signature (JWS keys), expiry, scope,
--- or user mapping. The token is a credential valid for about an hour, and this statement puts
--- it in query history, where anyone who can read that history can use it until it expires.
+-- or user mapping. The token is a credential valid for about an hour. When we checked
+-- (2026-11-30), query history stored this statement with the argument masked ('☺☺☺☺☺');
+-- check that yours does before relying on it.
 -- Try `deploy.py verify` first: it compares the claims with DESC SECURITY INTEGRATION without
 -- sending the token. Don't paste tokens into tickets, chat or shared worksheets.
 -- ===========================================================================================

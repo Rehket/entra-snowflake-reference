@@ -23,10 +23,10 @@ The guides explaining why each piece is shaped the way it is:
 | Path | What it is |
 |---|---|
 | [`snowflake-oauth/`](snowflake-oauth/README.md) | Entra app registrations (Bicep), the Snowflake security integration and users (SQL), `deploy.py` to drive both, and a small Starlette + Datastar demo app that runs the on-behalf-of exchange |
-| [`kvrotate/`](kvrotate/GITHUB_ACTIONS.md) | `kvrotate.py`: rotates Entra app secrets, Snowflake key pairs and random values into Key Vault, driven by a TOML file. Standard library only, plus the Snowflake connector for key registration |
+| [`kvrotate/`](kvrotate/GITHUB_ACTIONS.md) | `kvrotate.py`: rotates Snowflake key pairs, random values and Entra app secrets into Key Vault, driven by a TOML file per lane. Standard library only, plus the Snowflake connector for key registration |
 | [`snowflake-dcm/`](snowflake-dcm/README.md) | A template repository for Snowflake roles, database roles and grants as a DCM project, planned on pull requests and deployed on merge, as managed identities |
 | [`examples/`](examples/) | The smallest working versions: a GitHub Actions workflow and a Python script that sign in to Snowflake as a managed identity. Start here to learn the flow. |
-| [`.github/workflows/kvrotate.yml`](.github/workflows/kvrotate.yml) | The hardened version: runs kvrotate as a managed identity over GitHub OIDC |
+| [`.github/workflows/kvrotate.yml`](.github/workflows/kvrotate.yml) | The hardened version: runs kvrotate over GitHub OIDC, as one managed identity per lane. The snowflake lane has no Graph permission; the entra lane, which needs Graph, never signs in to Snowflake |
 | [`.github/workflows/test.yml`](.github/workflows/test.yml) | kvrotate's unit tests |
 
 ## Start here
@@ -58,9 +58,11 @@ longer served. Users signed in to Snowflake through the demo app with Entra v2 t
 | starlette / uvicorn | 1.10.0 / 0.54.0 |
 | datastar-py / Datastar JS | 1.0.3 / 1.0.5 |
 
-Not yet exercised in a real run: kvrotate's `entra-app-secret` rotation under
-`Application.ReadWrite.OwnedBy`, the `random` type, and staged activation. Unit tests cover
-them.
+On 2026-11-17 kvrotate's snowflake lane did the same as an identity with no Microsoft Graph
+permission and Key Vault access on individual secrets only, and rotated a `random` value. Its
+entra lane, as a separate identity holding `Application.ReadWrite.OwnedBy`, rotated and pruned
+a test app's client secrets. Not yet exercised in a real run: staged activation and the daily
+schedule. Unit tests cover staged activation.
 
 ## Before you use this
 
