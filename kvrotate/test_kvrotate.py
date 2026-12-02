@@ -543,11 +543,11 @@ class PruneTests(KvRotateTestCase):
         got = kvrotate.select_prune_candidates(ordered, 1, {"k2"}, "kvrotate-")
         self.assertEqual([c["keyId"] for c in got], ["k3", "k4", "k5"])
 
-    def test_non_entra_entries_skipped(self):
+    def test_random_without_retirement_skipped(self):
         code, so, _, logs = self.run_main("prune", "-c", str(self.config(RANDOM_HEX)), "--yes")
         self.assertEqual(code, 0)
         self.assertEqual(self.calls(), [])
-        self.assertIn("nothing to prune; skipped", logs)
+        self.assertIn("nothing to prune and retirement is off; skipped", logs)
 
 
 STAGED_SNOWFLAKE = SNOWFLAKE + "activate_after_days = 3\nexpire_current_after_days = 4\n"
@@ -648,15 +648,116 @@ class RetireTests(KvRotateTestCase):
     def test_config_validation(self):
         for defaults, body in [("retire_after_days = 0", ENTRA),
                                ('tags = { managed-by = "kvrotate" }', ENTRA.replace(
-                                   'type = "entra-app-secret"', 'type = "entra-app-secret"\nretire_after_days = 0'))]:
+                                   'type = "entra-app-secret"', 'type = "entra-app-secret"\nretire_after_days = -1'))]:
             with self.subTest(defaults=defaults):
                 with self.assertRaises(kvrotate.ConfigError) as cm:
                     kvrotate.load_config(self.config(body, defaults=defaults))
                 self.assertTrue(any("retire_after_days must be >= 1" in e for e in cm.exception.errors), cm.exception.errors)
+        # 0 on an entry is the opt-out, not an error.
+        cfg = kvrotate.load_config(self.config(RANDOM_HEX + "retire_after_days = 0\n", defaults="retire_after_days = 9"))
+        self.assertEqual(cfg.entries[0].retire_after_days, 0)
         cfg = kvrotate.load_config(self.config(ENTRA.replace('type = "entra-app-secret"',
                                                              'type = "entra-app-secret"\nretire_after_days = 5'),
                                                defaults="retire_after_days = 9"))
         self.assertEqual(cfg.entries[0].retire_after_days, 5)   # entry overrides defaults
+
+    def random_versions(self):
+        return [version("v-old", created_days_ago=60), version("v-new", created_days_ago=40)]
+
+    def test_random_entries_are_retired_too(self):
+        self.on("keyvault secret list-versions", self.random_versions())
+        self.on("keyvault secret set-attributes")
+        code, so, _, _ = self.run_main("prune", "-c", str(self.config(RANDOM_HEX, defaults="retire_after_days = 30")),
+                                       "--yes")
+        self.assertEqual(code, 0, so)
+        disabled = [c["argv"] for c in self.calls() if c["argv"][:3] == ["keyvault", "secret", "set-attributes"]]
+        self.assertEqual(len(disabled), 1, disabled)
+        self.assertTrue(self.opt(disabled[0], "--id").endswith("/v-old"))
+        self.assertIn("Key Vault versions only", so)
+
+    def test_entry_opt_out_beats_retire_after_flag(self):
+        self.on("keyvault secret list-versions", self.random_versions())
+        self.on("keyvault secret set-attributes")
+        code, _, _, logs = self.run_main("prune", "-c", str(self.config(RANDOM_HEX + "retire_after_days = 0\n",
+                                                                       defaults="retire_after_days = 30")),
+                                         "--retire-after", "1", "--yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("retirement is off", logs)
+
+
+class RotateDueTests(KvRotateTestCase):
+    """rotate --due with rotate_after_days: rotate only what is due, so a daily schedule can catch up."""
+
+    def due_config(self, body=RANDOM_HEX, rotate_after=30):
+        return str(self.config(body, defaults=f"rotate_after_days = {rotate_after}"))
+
+    def test_not_due_is_skipped_without_writing(self):
+        self.on("keyvault secret list-versions", [version("v1", created_days_ago=10)])
+        code, so, _, _ = self.run_main("rotate", "-c", self.due_config(), "--due")
+        self.assertEqual(code, 0)
+        self.assertNotIn("keyvault secret set", self.cmds())
+        self.assertRegex(so, r"SKIPPED\s+kv-example-apps/session-signing-key\s+not due \(due ")
+
+    def test_due_rotates(self):
+        self.on("keyvault secret list-versions", [version("v1", created_days_ago=30)])
+        self.on("keyvault secret set", SET_OK)
+        code, so, se, _ = self.run_main("rotate", "-c", self.due_config(), "--due")
+        self.assertEqual(code, 0, se)
+        self.set_call()
+
+    def test_missing_secret_is_due(self):
+        self.on("keyvault secret list-versions", exit=3, stderr=NOT_FOUND)
+        self.on("keyvault secret set", SET_OK)
+        code, _, se, logs = self.run_main("rotate", "-c", self.due_config(), "--due")
+        self.assertEqual(code, 0, se)
+        self.set_call()
+        self.assertIn("no version yet", logs)
+
+    def test_entries_without_rotate_after_days_are_skipped(self):
+        code, so, _, _ = self.run_main("rotate", "-c", str(self.config(RANDOM_HEX)), "--due")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("not due (no rotate_after_days)", so)
+
+    def test_rotated_at_tag_beats_creation_time(self):
+        # A staged entry's live version is created at activation; its rotated-at tag is the rotation.
+        old = iso(NOW - timedelta(days=40))
+        self.on("keyvault secret list-versions", [version("s1", enabled=False, created_days_ago=40,
+                                                          tags={"rotated-at": old})], contains="-next")
+        self.on("keyvault secret list-versions", [version("v1", created_days_ago=2, tags={"rotated-at": old})])
+        entry = kvrotate.load_config(self.config(STAGED_SNOWFLAKE, defaults="rotate_after_days = 30")).entries[0]
+        due, why = kvrotate.rotation_due(entry, NOW)
+        self.assertTrue(due, why)
+
+    def test_pending_staged_value_is_not_due(self):
+        self.on("keyvault secret list-versions", [version("s1", created_days_ago=40,
+                                                          tags={"activate-at": "2099-01-01T00:00:00Z"})],
+                contains="-next")
+        self.on("keyvault secret list-versions", [version("v1", created_days_ago=90)])
+        code, so, _, _ = self.run_main("rotate", "-c", self.due_config(STAGED_SNOWFLAKE), "--due")
+        self.assertEqual(code, 0)
+        self.assertIn("staged value activates 2099-01-01T00:00:00Z", so)
+        self.assertNotIn("keyvault secret set", self.cmds())
+
+    def test_dry_run_lists_only_due_entries(self):
+        self.on("keyvault secret list-versions", [version("v1", created_days_ago=31)])
+        code, so, _, _ = self.run_main("rotate", "-c", self.due_config(), "--due", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("[dry-run] rotate kv-example-apps/session-signing-key", so)
+        self.assertEqual({tuple(c["argv"][:3]) for c in self.calls()}, {("keyvault", "secret", "list-versions")})
+
+    def test_rotate_after_must_beat_expiry(self):
+        for defaults, body, msg in [
+                ("rotate_after_days = 180", ENTRA, "rotate_after_days (180) + activate_after_days (0)"),
+                ("rotate_after_days = 1", RANDOM_HEX.replace("expires_in_days = 365", "expires_in_days = 1"), "(1)"),
+                ("rotate_after_days = 0", ENTRA, "rotate_after_days must be >= 1")]:
+            with self.subTest(defaults=defaults):
+                with self.assertRaises(kvrotate.ConfigError) as cm:
+                    kvrotate.load_config(self.config(body, defaults=defaults))
+                self.assertTrue(any(msg in e for e in cm.exception.errors), cm.exception.errors)
+        cfg = kvrotate.load_config(self.config(ENTRA, defaults="rotate_after_days = 179"))
+        self.assertEqual(cfg.entries[0].rotate_after_days, 179)
 
 
 class StagedTests(KvRotateTestCase):

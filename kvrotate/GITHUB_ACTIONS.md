@@ -351,7 +351,7 @@ command:
 | When (UTC) | Command | What it does |
 |---|---|---|
 | Daily 06:17 | `activate` | Promotes staged values whose `activate-at` has passed. If nothing is due it exits 0, so pending entries don't turn the run red. Staged values go live on the first run after `activate-at`, up to 24h later |
-| 1st of the month, 06:37 | `rotate` | A new value for every entry. The previous one stays valid |
+| Daily 06:37 | `rotate --due` | A new value for each entry whose `rotate_after_days` has passed since its last rotation; the rest are skipped. The previous value stays valid |
 | Daily 06:57 | `prune` | Disables Key Vault versions that a newer version replaced at least `retire_after_days` ago, then removes the Snowflake keys and Entra credentials no enabled version references |
 
 **`retire_after_days` is what makes unattended rotation work.** Without it,
@@ -360,9 +360,22 @@ scheduled rotations pile up keys. A Snowflake user then reaches its 10-key
 limit, and `rotate` refuses. With it, the grace period counts from when a
 version was **replaced**, not from when it was created. So consumers that
 cached the old value always get the full period to re-read Key Vault, however
-long the old value was current. The newest enabled version is never retired,
-and `random` entries aren't touched. Pick a period longer than your slowest
-consumer's cache or restart cycle. The examples use 7 days.
+long the old value was current. The newest enabled version is never retired.
+This covers every type, `random` included; set `retire_after_days = 0` on an
+entry whose old versions must stay readable (it also overrides
+`--retire-after`). Pick a period longer than your slowest consumer's cache or
+restart cycle. The examples use 7 days.
+
+**Rotation runs daily and rotates only what is due.** GitHub can drop a
+scheduled run under load without reporting anything; on 2026-12-01 the
+monthly `rotate` cron never started while the daily ones did. A monthly
+"rotate everything" job turns one dropped run into a month without rotation.
+`rotate --due` rotates an entry once `rotate_after_days` have passed since its
+last rotation (the `rotated-at` tag, which activation carries over), so a
+dropped day is caught up the next day. The config check rejects
+`rotate_after_days + activate_after_days >= expires_in_days`, because the old
+value would expire before its replacement is live. Dispatch
+`-f command=rotate -f due_only=true` to see what the schedule would rotate.
 
 * An empty config file exits 0, with a "nothing to do" warning.
 * A manual run of any command is still available, and dry runs are the
@@ -437,8 +450,15 @@ consumer's cache or restart cycle. The examples use 7 days.
   in Key Vault, which confirms `OwnedBy` covers the appId lookup; and once the
   older Key Vault version was disabled, `prune` deleted that credential and
   kept the one Key Vault serves.
-* **Not yet exercised:** a scheduled run across `KVROTATE_LANES`, retirement
-  (`retire_after_days`) against a real vault, and staged activation.
+* **Not yet exercised:** staged activation (`activate_after_days`), GitHub-hosted
+  runners, and the `GITHUBACTIONS_GLOBAL` network rule.
+* **Verified 2026-11-18 to 2026-12-02 on schedule**, both lanes from `KVROTATE_LANES`:
+  daily `activate` and `prune` runs; the first scheduled retirement (2026-12-02)
+  disabled the 11-17 versions of a registered key pair, a `random` value and an
+  Entra secret, removed the key pair and the client secret they held, and kept
+  the 11-30 replacements; `rotate --due` skipped every entry not yet due. GitHub
+  created some scheduled runs eight to nine hours late and dropped the monthly
+  `rotate` cron on 2026-12-01, which is why rotation now runs daily with `--due`.
 * **Verified 2026-11-11 on a self-hosted runner** (Ubuntu 24.04, az 2.91.0, OpenSSL
   3.0.13, Python 3.14.10, snowflake-connector-python 5.2.0): federated login as the
   managed identity; Key Vault and Graph token pre-fetch; `check` signing in to

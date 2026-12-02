@@ -12,7 +12,9 @@
 # Runs from kvrotate/ (kvrotate.py, secrets-<lane>.toml, requirements-snowflake.txt).
 #   Schedule (each lane in the KVROTATE_LANES variable, default ["snowflake"]):
 #     daily    activate  promotes staged values that are due; no-op otherwise
-#     monthly  rotate    new value for every entry
+#     daily    rotate    --due: new value for each entry whose rotate_after_days has passed.
+#                        Daily, not monthly: GitHub drops scheduled runs under load without
+#                        telling anyone, and a dropped daily run is caught up the next day.
 #     daily    prune     disables Key Vault versions replaced >= retire_after_days ago, then
 #                        removes the keys and credentials no enabled version references
 #   DISABLED for now; uncomment `schedule:` below once the config files have entries.
@@ -21,13 +23,14 @@
 #   gh workflow run kvrotate.yml -f command=check
 #   gh workflow run kvrotate.yml -f lane=entra -f command=check
 #   gh workflow run kvrotate.yml -f command=rotate -f only="session-signing-key" -f dry_run=false
+#   gh workflow run kvrotate.yml -f command=rotate -f due_only=true            # what the schedule would rotate
 
 name: kvrotate
 
 on:
   # schedule:
   #   - cron: "17 6 * * *"   # activate (the CMD expression below maps each cron to its command)
-  #   - cron: "37 6 1 * *"   # rotate
+  #   - cron: "37 6 * * *"   # rotate --due
   #   - cron: "57 6 * * *"   # prune
   workflow_dispatch:
     inputs:
@@ -49,6 +52,10 @@ on:
         description: Dry run (uncheck to make changes)
         type: boolean
         default: true
+      due_only:
+        description: rotate only - just the entries that are due, as the schedule does
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -86,11 +93,12 @@ jobs:
       # `run:`, because `only` is free text and would otherwise be script injection.
       CMD: >-
         ${{ github.event_name != 'schedule' && inputs.command
-            || github.event.schedule == '37 6 1 * *' && 'rotate'
+            || github.event.schedule == '37 6 * * *' && 'rotate'
             || github.event.schedule == '57 6 * * *' && 'prune'
             || 'activate' }}
       ONLY: ${{ inputs.only }}
       DRY_RUN: ${{ github.event_name != 'schedule' && inputs.dry_run }}
+      DUE: ${{ (github.event_name == 'schedule' || inputs.due_only) && 'true' || 'false' }}
       # Snowflake sign-in as the managed identity (snowflake lane, entries with register = true).
       # The connector exchanges the GitHub OIDC token in this file for the identity's Entra token;
       # kvrotate rewrites the file with a fresh GitHub token before every Snowflake sign-in.
@@ -178,6 +186,14 @@ jobs:
               if [[ "$o" == -* ]]; then echo "::error::only: '$o' is not an entry name"; exit 2; fi
             done
             args+=(--only "${only[@]}")
+          fi
+          if [[ "$DUE" == true ]]; then
+            # Scheduled rotates always pass --due; a dispatch asks for it with due_only.
+            if [[ "$CMD" == rotate ]]; then
+              args+=(--due)
+            elif [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+              echo "::error::due_only applies to rotate only"; exit 2
+            fi
           fi
           if [[ "$DRY_RUN" == true && "$CMD" != check ]]; then
             args+=(--dry-run)
